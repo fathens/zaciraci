@@ -1,4 +1,5 @@
-"""Continuously archive shadow JSON events from Fly logs to daily local files."""
+"""Archive raw market observations from Fly logs to daily local files."""
+
 import argparse
 from datetime import datetime, timezone
 import json
@@ -24,19 +25,33 @@ def main():
     args = parser.parse_args()
     args.directory.mkdir(parents=True, exist_ok=True)
     while True:
-        process = subprocess.Popen(["fly", "logs", "--app", args.app, "--json"], stdout=subprocess.PIPE, text=True)
+        decode_errors = 0
+        process = subprocess.Popen(
+            ["fly", "logs", "--app", args.app, "--json"],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
         try:
             for line in process.stdout:
                 try:
                     event = decode(line)
                 except (ValueError, TypeError, KeyError) as error:
-                    print(f"Cannot decode log: {error}", file=sys.stderr)
-                    save(args.directory, dict(schema_version=1, event="archive_decode_error", timestamp=datetime.now(timezone.utc).isoformat(), details=dict(error=str(error))))
+                    decode_errors += 1
+                    if decode_errors == 1:
+                        print(f"Cannot decode log: {str(error)[:200]}", file=sys.stderr)
                     continue
                 if event is not None:
                     save(args.directory, event)
             status = process.wait()
-            save(args.directory, dict(schema_version=1, event="archive_disconnected", timestamp=datetime.now(timezone.utc).isoformat(), details=dict(exit_code=status)))
+            save(
+                args.directory,
+                dict(
+                    schema_version=2,
+                    event="archive_disconnected",
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    details=dict(exit_code=status, decode_errors=decode_errors),
+                ),
+            )
         finally:
             if process.poll() is None:
                 process.terminate()
