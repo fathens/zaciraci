@@ -194,6 +194,51 @@ where
     // スリッページポリシーに基づいて min_out を算出
     let min_out = slippage::calculate_min_out(estimated_output, policy)?;
 
+    let wbtc = "2260fac5e5542a773aa44fbcfedf7c193bc2c599.factory.bridge.near";
+    let shadow_id = if (from_token.to_string() == wbtc && to_token.to_string() == "wrap.near")
+        || (from_token.to_string() == "wrap.near" && to_token.to_string() == wbtc)
+    {
+        Some(uuid::Uuid::new_v4().to_string())
+    } else {
+        None
+    };
+    let record_shadow = |event: &str, details: serde_json::Value| {
+        if let Some(order_id) = shadow_id.as_ref() {
+            let payload = serde_json::json!({
+                "schema_version": 1,
+                "order_id": order_id,
+                "batch_id": params.recorder.get_batch_id(),
+                "event": event,
+                "timestamp": chrono::Utc::now().to_rfc3339(),
+                "details": details,
+            });
+            info!(log, "wbtc execution observation"; "shadow_event" => payload.to_string());
+        }
+    };
+    record_shadow(
+        "quote",
+        serde_json::json!({
+            "from_token": from_token.to_string(),
+            "to_token": to_token.to_string(),
+            "input_raw": swap_amount.to_string(),
+            "output_raw": estimated_output.to_string(),
+            "min_output_raw": min_out.to_string(),
+            "pool_ids": path.0.iter().map(|pair| pair.pair_id().pool_id).collect::<Vec<_>>(),
+            "source": "database_pool_estimate",
+            "pool_observed_at": null,
+            "signal_expires_at": null,
+        }),
+    );
+    if let Some(order_id) = shadow_id.as_ref() {
+        crate::wbtc_shadow::track(
+            order_id.clone(),
+            params.recorder.get_batch_id().to_string(),
+            from_token.to_string() == "wrap.near",
+            swap_amount,
+            path.0.iter().map(|pair| pair.pair_id().pool_id).collect(),
+        );
+    }
+
     debug!(log, "slippage protection";
         "policy" => %policy,
         "estimated_output" => estimated_output,
@@ -207,15 +252,40 @@ where
 
     // スワップを実行
     let (sent_tx, out) =
-        blockchain::ref_finance::swap::run_swap(client, wallet, &path.0, arg).await?;
+        match blockchain::ref_finance::swap::run_swap(client, wallet, &path.0, arg).await {
+            Ok(result) => result,
+            Err(error) => {
+                record_shadow(
+                    "submission_error",
+                    serde_json::json!({"error": error.to_string()}),
+                );
+                return Err(error);
+            }
+        };
+    record_shadow(
+        "submitted",
+        serde_json::json!({"transaction": sent_tx.to_string()}),
+    );
 
     let outcome = match sent_tx.wait_for_success().await {
         Ok(outcome) => outcome,
         Err(e) => {
+            record_shadow(
+                "confirmation_error",
+                serde_json::json!({"error": e.to_string()}),
+            );
             error!(log, "swap transaction failed"; "error" => %e);
             return Err(anyhow::anyhow!("Swap transaction failed: {}", e));
         }
     };
+
+    record_shadow(
+        "confirmed",
+        serde_json::json!({
+            "actual_output_raw": blockchain::ref_finance::swap::extract_actual_output(&outcome)
+                .ok().map(|amount| amount.to_string()),
+        }),
+    );
 
     // トークンの decimals を取得して TokenAmount を作成
     let from_decimals =

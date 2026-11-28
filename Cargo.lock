@@ -4510,6 +4510,7 @@ dependencies = [
  "num-traits",
  "persistence",
  "proptest",
+ "reqwest",
  "serde",
  "serde_json",
  "serial_test",
