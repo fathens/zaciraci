@@ -70,7 +70,6 @@ where
     W: Wallet,
 {
     let log = DEFAULT.new(o!("function" => "trade::start"));
-    crate::wbtc_shadow::strategy_restarted();
 
     info!(log, "starting portfolio-based trading strategy");
 

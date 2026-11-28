@@ -4494,6 +4494,7 @@ version = "1.5.2"
 dependencies = [
  "anyhow",
  "assertables",
+ "base64 0.22.1",
  "bigdecimal",
  "blockchain",
  "chrono",

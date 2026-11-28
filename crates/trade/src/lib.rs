@@ -41,7 +41,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 pub async fn run(cfg: ConfigResolver) {
-    wbtc_shadow::start();
+    wbtc_shadow::start(cfg);
     // DB からトークン decimals キャッシュを初期化
     if let Err(e) = token_cache::load_from_db().await {
         let log = DEFAULT.new(o!("function" => "run"));

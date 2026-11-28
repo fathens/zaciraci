@@ -1448,6 +1448,16 @@ define_typed_config! {
         default: false
     }
 
+    fn wbtc_shadow_enabled() -> bool {
+        key: "WBTC_SHADOW_ENABLED",
+        default: false
+    }
+
+    fn wbtc_shadow_rpc_url() -> String {
+        key: "WBTC_SHADOW_RPC_URL",
+        default: ""
+    }
+
     /// Minimum holding horizon (in days) for the liquid-staking carry mode.
     ///
     /// The carry backtest showed positive returns only for holds of at least
