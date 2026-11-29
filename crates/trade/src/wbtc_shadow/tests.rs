@@ -1,6 +1,18 @@
 use super::*;
 use common::config::MockConfig;
 
+fn evaluate(
+    pool: PoolInfoBared,
+    block: BlockHeader,
+    btc: TimedBook,
+    near: TimedBook,
+    now: i64,
+) -> Result<Observation> {
+    let observation = assemble(pool, block, btc, near, now)?;
+    validate_observation(&observation).map_err(|reason| anyhow::anyhow!("{reason:?}"))?;
+    Ok(observation)
+}
+
 fn pool() -> PoolInfoBared {
     serde_json::from_value(
         json!({"pool_kind":"SIMPLE_POOL", "token_account_ids":[WBTC,"wrap.near"],
@@ -57,7 +69,7 @@ fn raw_observation_preserves_reserves_and_books_without_derived_prices() {
         )
         .unwrap()
         .near_index,
-        0
+        Some(0)
     );
 }
 
@@ -124,6 +136,11 @@ fn dedicated_endpoint_is_required() {
         "http://research.example",
         "https://rpc.mainnet.near.org",
         "https://user:secret@research.example",
+        "https://near.org",
+        "https://rpc.mainnet.near.org./",
+        "https://127.0.0.1",
+        "https://[::1]",
+        "https://2130706433",
     ] {
         assert!(validate_endpoint(endpoint, &[]).is_err());
     }
@@ -146,12 +163,97 @@ fn dedicated_endpoint_is_required() {
     assert_eq!(bounded_error(&error).len(), 1024);
 }
 
+#[test]
+fn endpoint_aliases_and_invalid_trading_urls_fail_closed() {
+    for trading in ["https://research.example.", "not a url", "file:///tmp/rpc"] {
+        assert!(validate_endpoint("https://research.example", &[trading.into()]).is_err());
+    }
+    assert!(
+        validate_endpoint(
+            "https://RESEARCH.EXAMPLE.",
+            &["https://research.example".into()]
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn rejected_observations_preserve_raw_data_with_bounded_events() {
+    let now = 1_000_000;
+    let mut observation = assemble(
+        pool(),
+        header(now - 120001),
+        timed("BTCUSDT", now),
+        timed("NEARUSDT", now),
+        now,
+    )
+    .unwrap();
+    assert_eq!(validate_observation(&observation), Err(Rejection::PoolAge));
+    let (event, details) = observation_event(&observation, "fixture", now, now);
+    assert_eq!(event, "market_rejected");
+    assert_eq!(details["reason"], "pool_age");
+    assert!(details.get("observation").is_some());
+    observation.btc.book.bid = "1".repeat(65);
+    let (_, details) = observation_event(&observation, "fixture", now, now);
+    assert_eq!(details["reason"], "observation_limit");
+    assert!(details.get("observation").is_none());
+    assert!(details.to_string().len() < EVENT_LIMIT);
+}
+
+#[test]
+fn validation_accepts_boundaries_and_matches_shared_fixture() {
+    let now = 1_000_000;
+    let mut observation = assemble(
+        pool(),
+        header(now),
+        timed("BTCUSDT", now),
+        timed("NEARUSDT", now),
+        now,
+    )
+    .unwrap();
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../research/wbtc_shadow/observation_fixture.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&observation).unwrap(),
+        fixture["details"]["observation"]
+    );
+    observation.pool_timestamp_ms = now - 120000;
+    observation.btc.requested_at_ms = now - 5000;
+    observation.pool.total_fee = 9999;
+    assert_eq!(validate_observation(&observation), Ok(()));
+    observation.btc.requested_at_ms -= 1;
+    assert_eq!(validate_observation(&observation), Err(Rejection::BookAge));
+}
+
 #[tokio::test]
 async fn disabled_tick_needs_no_endpoint_or_network() {
-    let cfg = MockConfig::default();
+    let mut cfg = MockConfig::default();
+    cfg.wbtc_shadow_enabled = Some(false);
     assert!(!cfg.wbtc_shadow_enabled());
-    assert!(cfg.wbtc_shadow_rpc_url().is_empty());
-    assert!(tick(&reqwest::Client::new(), &cfg).await.unwrap().is_none());
+    assert!(
+        tick(&reqwest::Client::new(), &cfg, "", &[])
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn enabled_tick_rejects_invalid_startup_url_without_global_config() {
+    let mut cfg = MockConfig::default();
+    cfg.wbtc_shadow_enabled = Some(true);
+    assert!(
+        tick(
+            &reqwest::Client::new(),
+            &cfg,
+            "https://rpc.mainnet.near.org.",
+            &[]
+        )
+        .await
+        .is_err()
+    );
 }
 
 #[tokio::test]

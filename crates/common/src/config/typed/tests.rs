@@ -657,7 +657,7 @@ fn test_value_type_result_string() {
 #[test]
 fn test_key_definitions_count() {
     // define_typed_config! に定義されたキーの数と一致すること
-    assert_eq!(KEY_DEFINITIONS.len(), 86);
+    assert_eq!(KEY_DEFINITIONS.len(), 85);
 }
 
 #[test]
@@ -1085,16 +1085,16 @@ fn test_trade_lst_carry_enabled_default() {
 #[serial]
 fn test_wbtc_shadow_defaults_and_runtime_override() {
     let _enabled_env = EnvGuard::remove("WBTC_SHADOW_ENABLED");
-    let _url_env = EnvGuard::remove("WBTC_SHADOW_RPC_URL");
     crate::config::store::remove("WBTC_SHADOW_ENABLED");
-    crate::config::store::remove("WBTC_SHADOW_RPC_URL");
     assert!(!typed().wbtc_shadow_enabled());
-    assert!(typed().wbtc_shadow_rpc_url().is_empty());
+    assert!(
+        !KEY_DEFINITIONS
+            .iter()
+            .any(|definition| definition.key == "WBTC_SHADOW_RPC_URL")
+    );
     {
         let _enabled = ConfigGuard::new("WBTC_SHADOW_ENABLED", "true");
-        let _url = ConfigGuard::new("WBTC_SHADOW_RPC_URL", "https://research.example");
         assert!(typed().wbtc_shadow_enabled());
-        assert_eq!(typed().wbtc_shadow_rpc_url(), "https://research.example");
     }
     assert!(!typed().wbtc_shadow_enabled());
 }

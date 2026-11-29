@@ -51,6 +51,7 @@ pub struct StartupConfig {
     /// collector. Empty when the collector is not configured; the
     /// collector refuses to start without it.
     pub nearblocks_api_key: SecretString,
+    pub wbtc_shadow_rpc_url: SecretString,
 }
 
 impl fmt::Debug for StartupConfig {
@@ -78,6 +79,7 @@ impl fmt::Debug for StartupConfig {
             .field("instance_id", &self.instance_id)
             .field("google_client_id", &presence(&self.google_client_id))
             .field("nearblocks_api_key", &self.nearblocks_api_key)
+            .field("wbtc_shadow_rpc_url", &self.wbtc_shadow_rpc_url)
             .finish()
     }
 }
@@ -99,6 +101,9 @@ impl StartupConfig {
             google_client_id: env_string("GOOGLE_CLIENT_ID").unwrap_or_default(),
             nearblocks_api_key: SecretString::new(
                 env_string("NEARBLOCKS_API_KEY").unwrap_or_default(),
+            ),
+            wbtc_shadow_rpc_url: SecretString::new(
+                env_string("WBTC_SHADOW_RPC_URL").unwrap_or_default(),
             ),
         }
     }
@@ -128,6 +133,26 @@ fn env_json<T: DeserializeOwned>(key: &str) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn research_rpc_ignores_runtime_config() {
+        let _override = crate::config::store::ConfigGuard::new(
+            "WBTC_SHADOW_RPC_URL",
+            "https://runtime.invalid/private-key",
+        );
+        let config = StartupConfig::resolve();
+        assert_eq!(
+            config.wbtc_shadow_rpc_url.expose(),
+            env_string("WBTC_SHADOW_RPC_URL").unwrap_or_default()
+        );
+        assert!(!format!("{config:?}").contains("runtime.invalid"));
+        assert!(
+            !crate::config::resolve_all_without_db()
+                .iter()
+                .any(|value| value.key == "WBTC_SHADOW_RPC_URL")
+        );
+    }
 
     #[test]
     fn test_env_string_returns_none_for_missing() {
@@ -173,12 +198,14 @@ mod tests {
             instance_id: "primary".to_string(),
             google_client_id: "123-abc.apps.googleusercontent.com".to_string(),
             nearblocks_api_key: SecretString::new("nb-key-0123456789abcdef".to_string()),
+            wbtc_shadow_rpc_url: SecretString::new("https://rpc.example/private-api-key".into()),
         };
         let formatted = format!("{config:?}");
         assert!(!formatted.contains("supersecret"));
         assert!(!formatted.contains("word1 word2 word3"));
         assert!(!formatted.contains("123-abc.apps.googleusercontent.com"));
         assert!(!formatted.contains("nb-key-0123456789abcdef"));
+        assert!(!formatted.contains("private-api-key"));
         assert!(formatted.contains("[redacted]"));
         // Non-secret fields remain readable.
         assert!(formatted.contains("alice.near"));
@@ -200,6 +227,7 @@ mod tests {
             instance_id: "*".to_string(),
             google_client_id: String::new(),
             nearblocks_api_key: SecretString::new(String::new()),
+            wbtc_shadow_rpc_url: SecretString::new(String::new()),
         };
         let formatted = format!("{config:?}");
         assert!(formatted.contains("[unset]"));

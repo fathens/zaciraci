@@ -1454,12 +1454,6 @@ define_typed_config! {
         default: false
     }
 
-    #[doc = "WBTC の研究用専用 HTTPS RPC URL（売買用とは独立した接続先）"]
-    fn wbtc_shadow_rpc_url() -> String {
-        key: "WBTC_SHADOW_RPC_URL",
-        default: ""
-    }
-
     /// Minimum holding horizon (in days) for the liquid-staking carry mode.
     ///
     /// The carry backtest showed positive returns only for holds of at least
