@@ -70,10 +70,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha="$(git rev-parse HEAD)"
+          # Empty fields are replaced with "none" so the three columns stay aligned
+          # (conclusion is "" while a run is still in progress).
           result="$(gh run list --workflow check.yml --commit "$sha" --limit 1 \
             --json status,conclusion,url \
-            --jq '.[0] | "\(.status // "none") \(.conclusion // "none") \(.url // "")"')"
-          read -r status conclusion url <<<"$result"
+            --jq '.[0] | [.status, .conclusion, .url] | map(if . == null or . == "" then "none" else . end) | join(" ")')"
+          read -r status conclusion url <<<"${result:-none none none}"
           echo "Check run for $sha: status=$status conclusion=$conclusion $url"
           if [ "$status" != "completed" ] || [ "$conclusion" != "success" ]; then
             echo "::error::develop@${sha} has no successful Check run (status=$status, conclusion=$conclusion). Release aborted."
