@@ -1,0 +1,220 @@
+name: Release
+
+# Git Flow release automation.
+#
+# Starting from `develop`, this workflow:
+#   1. computes the next version from `[workspace.package] version` in Cargo.toml
+#   2. creates `release/<version>`, bumps Cargo.toml + Cargo.lock, commits
+#   3. merges the release branch into `main` (--no-ff) and tags it `<version>`
+#   4. back-merges the tag into `develop` (--no-ff)
+#   5. pushes main, develop and the tag atomically
+#   6. publishes a GitHub Release with auto-generated notes
+#   7. dispatches the Deploy workflow for `main`
+#
+# Step 7 is needed because pushes made with GITHUB_TOKEN never trigger other
+# workflows, so the `push: main` trigger in deploy.yml does not fire on its own.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version part to increment"
+        type: choice
+        required: true
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+      dry_run:
+        description: "Prepare everything locally but do not push, publish or deploy"
+        type: boolean
+        required: false
+        default: false
+
+# One release at a time; never cancel a release that is already pushing.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write # push main/develop/tag and create the GitHub Release
+  actions: write # dispatch deploy.yml
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Release (${{ inputs.bump }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Refuse to run from a branch other than develop
+        if: github.ref != 'refs/heads/develop'
+        run: |
+          echo "::error::Run this workflow from the develop branch (got ${{ github.ref }})."
+          exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+          fetch-depth: 0
+
+      - name: Verify develop passed the Check workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha="$(git rev-parse HEAD)"
+          result="$(gh run list --workflow check.yml --commit "$sha" --limit 1 \
+            --json status,conclusion,url \
+            --jq '.[0] | "\(.status // "none") \(.conclusion // "none") \(.url // "")"')"
+          read -r status conclusion url <<<"$result"
+          echo "Check run for $sha: status=$status conclusion=$conclusion $url"
+          if [ "$status" != "completed" ] || [ "$conclusion" != "success" ]; then
+            echo "::error::develop@${sha} has no successful Check run (status=$status, conclusion=$conclusion). Release aborted."
+            exit 1
+          fi
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false # nothing is compiled; cargo is only used to refresh Cargo.lock
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Compute next version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          current="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}' Cargo.toml)"
+          if ! [[ "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error::Could not read a MAJOR.MINOR.PATCH version from [workspace.package] in Cargo.toml (got '$current')."
+            exit 1
+          fi
+          major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}" patch="${BASH_REMATCH[3]}"
+          case "$BUMP" in
+            major) major=$((major + 1)); minor=0; patch=0 ;;
+            minor) minor=$((minor + 1)); patch=0 ;;
+            patch) patch=$((patch + 1)) ;;
+            *) echo "::error::Unknown bump type '$BUMP'."; exit 1 ;;
+          esac
+          next="${major}.${minor}.${patch}"
+          previous_tag="$(git describe --tags --abbrev=0 origin/main 2>/dev/null || true)"
+          echo "current=$current" >>"$GITHUB_OUTPUT"
+          echo "next=$next" >>"$GITHUB_OUTPUT"
+          echo "branch=release/$next" >>"$GITHUB_OUTPUT"
+          echo "previous_tag=$previous_tag" >>"$GITHUB_OUTPUT"
+          echo "Releasing $current -> $next ($BUMP); previous tag on main: ${previous_tag:-<none>}"
+
+      - name: Check release preconditions
+        env:
+          NEXT: ${{ steps.version.outputs.next }}
+          BRANCH: ${{ steps.version.outputs.branch }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/$NEXT" >/dev/null; then
+            echo "::error::Tag $NEXT already exists."
+            exit 1
+          fi
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
+            echo "::error::Branch $BRANCH already exists on origin. Finish or delete it first."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor origin/main develop; then
+            echo "::error::origin/main contains commits that are not in develop (unmerged hotfix?). Back-merge main into develop first."
+            exit 1
+          fi
+
+      - name: Create release branch and bump version
+        env:
+          CURRENT: ${{ steps.version.outputs.current }}
+          NEXT: ${{ steps.version.outputs.next }}
+          BRANCH: ${{ steps.version.outputs.branch }}
+        run: |
+          git switch -c "$BRANCH" develop
+          sed -i "/^\[workspace\.package\]/,/^\[/s/^version *= *\"${CURRENT}\"/version = \"${NEXT}\"/" Cargo.toml
+          cargo update --workspace
+
+          written="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}' Cargo.toml)"
+          if [ "$written" != "$NEXT" ]; then
+            echo "::error::Cargo.toml version is '$written' after the bump, expected '$NEXT'."
+            exit 1
+          fi
+          changed="$(git status --porcelain | awk '{print $2}' | sort | tr '\n' ' ')"
+          if [ "$changed" != "Cargo.lock Cargo.toml " ]; then
+            echo "::error::Unexpected files changed by the version bump: $changed"
+            git status --porcelain
+            exit 1
+          fi
+          git commit -am "bump version to $NEXT"
+          git show --stat HEAD
+
+      - name: Merge into main and tag
+        env:
+          NEXT: ${{ steps.version.outputs.next }}
+          BRANCH: ${{ steps.version.outputs.branch }}
+        run: |
+          git switch main
+          git merge --no-ff -m "Merge branch '$BRANCH'" "$BRANCH"
+          git tag -a "$NEXT" -m "$NEXT"
+
+      - name: Back-merge into develop
+        env:
+          NEXT: ${{ steps.version.outputs.next }}
+          BRANCH: ${{ steps.version.outputs.branch }}
+        run: |
+          git switch develop
+          git merge --no-ff -m "Merge tag '$NEXT' into develop" "$NEXT"
+          git branch -d "$BRANCH"
+          git log --oneline --graph --decorate -8 develop
+
+      - name: Push main, develop and tag
+        if: ${{ !inputs.dry_run }}
+        env:
+          NEXT: ${{ steps.version.outputs.next }}
+        run: git push --atomic origin main develop "refs/tags/$NEXT"
+
+      - name: Create GitHub Release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEXT: ${{ steps.version.outputs.next }}
+          PREVIOUS_TAG: ${{ steps.version.outputs.previous_tag }}
+        run: |
+          args=(--verify-tag --title "$NEXT" --generate-notes)
+          if [ -n "$PREVIOUS_TAG" ]; then
+            args+=(--notes-start-tag "$PREVIOUS_TAG")
+          fi
+          gh release create "$NEXT" "${args[@]}"
+
+      - name: Trigger Deploy for main
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run deploy.yml --ref main
+
+      - name: Summary
+        env:
+          CURRENT: ${{ steps.version.outputs.current }}
+          NEXT: ${{ steps.version.outputs.next }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          {
+            echo "## Release $NEXT"
+            echo
+            echo "- bump: \`${{ inputs.bump }}\` ($CURRENT -> $NEXT)"
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "- **dry run**: nothing was pushed, published or deployed"
+            else
+              echo "- pushed \`main\`, \`develop\` and tag \`$NEXT\`"
+              echo "- release: ${{ github.server_url }}/${{ github.repository }}/releases/tag/$NEXT"
+              echo "- Deploy workflow dispatched for \`main\`"
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"

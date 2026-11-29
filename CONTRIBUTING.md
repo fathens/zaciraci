@@ -252,6 +252,15 @@ fn test_example() {
 - リリースは `release/*` ブランチで準備
 - 緊急修正は `hotfix/*` ブランチで対応
 
+#### リリース手順
+リリースは GitHub Actions の **Release** ワークフロー（`.github/workflows/release.yml`）で行う。手動で `release/*` ブランチを切る必要はない。
+
+1. Actions タブで Release ワークフローを `develop` ブランチから手動実行し、`bump` に `patch` / `minor` / `major` のいずれかを選ぶ
+2. ワークフローが `Cargo.toml` の `[workspace.package] version` と `Cargo.lock` をインクリメントし、`release/<version>` → `main` へのマージ、タグ付け、`develop` へのバックマージ、GitHub Release の作成、Deploy ワークフローの起動まで行う
+3. `dry_run` を有効にすると push / Release 作成 / Deploy を行わずに手順だけ検証できる
+
+前提: `develop` の HEAD で Check ワークフローが成功していること、`main` が `develop` に取り込まれていること（未バックマージの hotfix があると中断する）
+
 ### プルリクエスト
 - develop ブランチから機能ブランチを作成
 - レビュー依頼前にCIが通ることを確認
