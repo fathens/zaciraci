@@ -2,6 +2,7 @@ import copy
 from decimal import Decimal
 import json
 import unittest
+from pathlib import Path
 
 from analyze_wbtc_shadow import (
     WBTC,
@@ -142,8 +143,12 @@ class AnalysisTests(unittest.TestCase):
     def test_all_caps_share_eligibility_and_report_censoring(self):
         events = [event(minute * 60) for minute in range(1801)]
         result = analyze(events, sizes=(Decimal(1),))
-        reports = [row for row in result["reports"] if row["subset"] == "all_hours"]
-        self.assertEqual(len(reports), 4)
+        reports = [
+            row
+            for row in result["reports"]
+            if row["subset"] == "all_hours" and row["cohort"] == "all"
+        ]
+        self.assertEqual(len(reports), 8)
         self.assertTrue(
             all(row["status_counts"] == reports[0]["status_counts"] for row in reports)
         )
@@ -182,6 +187,86 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(analyze([])["reports"], [])
         with self.assertRaises(ValueError):
             analyze([], window_minutes=138)
+
+    def test_shared_fixture_and_malformed_logs(self):
+        fixture = json.loads(
+            Path(__file__).with_name("observation_fixture.json").read_text()
+        )
+        self.assertEqual(normalize(fixture["details"]["observation"])["fair"], 1)
+        for line in (
+            "{",
+            '{"shadow_market_event":"{"}',
+            "[" * 2000,
+            '{"event":[],"schema_version":2,"details":{}}',
+        ):
+            self.assertIsNone(decode(line))
+
+    def test_drift_diagnostic_has_correct_sign_for_both_sides(self):
+        for buy in (True, False):
+            for ratio in (0.99, 1.01):
+                window = [
+                    dict(
+                        time=minute * 60,
+                        near=10**35,
+                        token=10**35,
+                        fee=0,
+                        relative=20 if buy else -20,
+                        fair=1.0,
+                    )
+                    for minute in range(151)
+                ]
+                window[135]["fair"] = ratio
+                window[135]["near"] = int(10**35 * ratio)
+                result = compare(window, Decimal(1), buy, 120)
+                self.assertAlmostEqual(result["drift_adjusted_bps"], 0, places=4)
+
+    def test_rejected_data_can_be_reprocessed_and_missing_start_is_counted(self):
+        rejected = event(0)
+        rejected["event"] = "market_rejected"
+        rejected["details"]["reason"] = "pool_age"
+        rejected["details"]["observation"]["pool_timestamp_ms"] = -121000
+        self.assertEqual(len(prepare([rejected], max_pool_age=122)[0]), 1)
+        result = analyze([rejected, event(3600)], sizes=(Decimal(1),))
+        self.assertEqual(result["orders"][0]["status"], "missing_scheduled_start")
+        self.assertEqual(result["orders"][0]["relative_bin"], "unknown")
+
+    def test_own_trade_unknown_coverage_and_exclusion(self):
+        events = [event(minute * 60) for minute in range(1801)]
+        unknown = analyze(events, sizes=(Decimal(1),))
+        self.assertTrue(
+            all(row["own_trade_status"] == "unknown" for row in unknown["orders"])
+        )
+        document = dict(
+            sender="bot.near",
+            covered_from_ms=0,
+            covered_until_ms=1800 * 60000,
+            trades=[dict(sender="bot.near", timestamp_ms=25 * 3600000, pools=[974])],
+        )
+        result = analyze(events, sizes=(Decimal(1),), own_trades=document)
+        self.assertTrue(
+            any(row["own_trade_status"] == "present" for row in result["orders"])
+        )
+        self.assertTrue(
+            any(
+                row["own_trade_status"] == "absent_in_covered_window"
+                for row in result["orders"]
+            )
+        )
+        for report in result["reports"]:
+            if report["cohort"] == "no_observed_own_trade":
+                self.assertNotIn("present", report["own_trade_counts"])
+                self.assertNotIn("unknown", report["own_trade_counts"])
+
+    def test_gap_threshold_is_explicit_and_shared(self):
+        events = [event(minute * 60) for minute in range(1801) if minute != 1501]
+        strict = analyze(events, sizes=(Decimal(1),), max_gap=60)
+        relaxed = analyze(events, sizes=(Decimal(1),), max_gap=120)
+        self.assertGreater(
+            sum(row["status"] == "market_gap" for row in strict["orders"]),
+            sum(row["status"] == "market_gap" for row in relaxed["orders"]),
+        )
+        with self.assertRaises(ValueError):
+            analyze([], max_gap=0)
 
 
 if __name__ == "__main__":

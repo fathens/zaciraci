@@ -30,12 +30,14 @@ def main():
             ["fly", "logs", "--app", args.app, "--json"],
             stdout=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         try:
             for line in process.stdout:
                 try:
-                    event = decode(line)
-                except (ValueError, TypeError, KeyError) as error:
+                    event = decode(line, strict=True)
+                except (ValueError, TypeError, KeyError, RecursionError) as error:
                     decode_errors += 1
                     if decode_errors == 1:
                         print(f"Cannot decode log: {str(error)[:200]}", file=sys.stderr)

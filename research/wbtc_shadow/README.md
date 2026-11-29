@@ -1,5 +1,81 @@
 # WBTC market timing experiment (schema 2)
 
+## Re-review decisions and collection contract
+
+- The RPC host is normalized before comparison (including terminal dots);
+  IP literals, near.org and trading-host aliases with the same normalized name
+  are rejected. Malformed trading URLs fail closed. DNS/CNAME aliases and shared
+  provider quotas still require operator verification.
+- Rejected quality observations retain their raw fields with fixed reason codes.
+  Strings are limited to 64 UTF-8 bytes, arrays to eight elements and raw payloads
+  to 7 KiB, leaving envelope space below the 8 KiB event limit. Oversized data is
+  omitted, never truncated into a plausible observation. Parsing, incomplete
+  responses, block-hash mismatch and transport failures remain unavailable events:
+  this is not a complete archive of arbitrary upstream HTTP responses.
+- Events include scheduled tick time, request-start time and observation time.
+  Schema 2 is extended additively; old observations without scheduling metadata
+  fall back to observation time. Analysis revalidates raw rejected observations;
+  acceptance is not determined by their collector label.
+- Collection gaps are not random and retaining rejected observations does not
+  recover outages. Reports include censor rates by absolute initial relative
+  deviation; unavailable initial deviations are explicitly unknown. Scheduling
+  metadata preserves leading/trailing failures in the attempted observation span,
+  but cannot identify time before the first or after the last archived event.
+- Reports are separated by side, size, cap and UTC subset. The original arithmetic
+  improvement remains the primary quote-path metric. The drift diagnostic is
+  `10000 * (ln(output_delayed/output_immediate) - sign * ln(fair_delayed/fair_immediate))`,
+  with sign -1 for buy and +1 for sell. Both fair prices are measured at the
+  modeled execution times. This log-based diagnostic is not a causal alpha estimate.
+- Use `--max-gap 120` to set the maximum gap between retained samples; scheduled
+  start/end tolerance remains 120 seconds. Freeze this threshold before outcome
+  inspection; relaxing it does not interpolate missing quotes. The pool-age
+  threshold is separately configurable via `--max-pool-age`.
+- Three-day bootstrap intervals are exploratory. Observed days / three is shown
+  as a nominal block-count diagnostic, not an independence guarantee. Few blocks
+  make confidence intervals unreliable.
+- Binance availability depends on region; the configured Fly region is nrt.
+  HTTP 451 or other errors must be treated as missing data, not zero improvement.
+
+### Optional own-trade export
+
+Keep persistence/ref_flow access outside the collector. Supply an externally
+prepared, complete ref_flow export via `--own-trades own-trades.json`:
+
+```json
+{
+  "sender": "bot.near",
+  "covered_from_ms": 1795824000000,
+  "covered_until_ms": 1795910400000,
+  "trades": [
+    {"sender": "bot.near", "timestamp_ms": 1795824060000, "pools": [974]}
+  ]
+}
+```
+
+Times are UTC epoch milliseconds of the actual trade; pools are all pool IDs
+in its route. Export from ref_flow using sender, timestamp and hops/pools, not
+from order-intent logs. Only assert a covered interval when receipt enrichment
+and ingestion are complete, including confirmation of zero trades.
+This tool trusts the declared coverage; it cannot prove upstream completeness.
+If coverage is discontinuous, analyze each complete interval separately.
+
+Without this input, own-trade status is unknown, not absent. Reports show both
+all windows and a cohort with no observed pool-974 self-trade in fully covered
+windows. Every cap uses the same full observation window plus endpoint tolerance
+for exclusion. Trades before the window can still affect reserves and the rolling
+baseline; this filtering does not construct counterfactual reserves. In particular,
+the bot's 00 UTC executions may contaminate the near-00UTC subset.
+
+### Retirement checklist
+
+Disable collection, preserve the eight-week archive, and remove the worker call
+and module from trade/lib.rs, the collector and tests, the enable key and its
+key-count test update, the startup secret and fixture fields, and this research
+directory. Remove the Python CI step and unused trade reqwest/base64 dependencies
+only after checking other callers. Remove the deployed secret separately.
+Prefer squash merge for the existing feature history; do not force-rewrite the
+published branch solely to hide intermediate review fixes.
+
 ## Revision proposal and self-review
 
 PR #9 review identified coupling to the live order path, unconditional polling,
@@ -34,8 +110,9 @@ Self-review findings and decisions:
   a new holdout before claiming generalization.
 - Latest bookTicker replaces closed candles. Local request/receive times measure
   transport freshness, **not exchange event time**; quote skew/staleness can remain.
-  Collector rejects requests or retained books older than five seconds. The raw
-  pool block can be up to 120 seconds old; analysis defaults to a stricter 30 seconds.
+  Collector flags books older than five seconds and pool blocks older than 120
+  seconds as rejected, preserving bounded raw observations. Analysis defaults to
+  a stricter pool age of 30 seconds and reports the retained age/spread distribution.
 - A separate host is required from configured trading RPCs, with no near.org
   fallback. Host separation cannot prove independent provider/IP quota. Before
   enabling, the operator must choose a separately budgeted endpoint and confirm
@@ -57,9 +134,14 @@ Default settings:
 | Key | Default | Meaning |
 |---|---|---|
 | `WBTC_SHADOW_ENABLED` | `false` | Per-tick collection gate, through ConfigResolver |
-| `WBTC_SHADOW_RPC_URL` | empty | Required HTTPS research RPC; separate host/quota |
+| `WBTC_SHADOW_RPC_URL` | empty | Startup-only secret environment variable; dedicated HTTPS RPC |
 
-Use the existing runtime config mechanism to set the URL and enable collection.
+Set the URL through the deployment's secret environment mechanism before process
+startup. Only the enable flag uses runtime config. Changing the URL requires a
+restart; turning collection off does not. The URL is not a ConfigResolver key and
+does not appear in resolved key definitions. If an older version stored a URL in
+config_store, remove that legacy entry and its credential-bearing history through
+the approved operational procedure, and rotate any exposed provider key.
 No endpoints, credentials, Fly deployments or production settings are changed by
 this patch. There are no wallet, signing, execution or simulation dependencies in
 the collector. Binance's public endpoint remains the reference-price source.
@@ -71,8 +153,9 @@ Fly CLI. Enable JSON info logs. Keep the existing single Fly instance.
 python research/wbtc_shadow/capture_wbtc_logs.py --app zaciraci --directory /durable/path/wbtc-shadow
 ```
 
-Verify minute `market` events and inspect `market_unavailable`/`worker_failed`.
-Only schema 2 market observations are accepted by this analyzer. Schema 1 output
+Verify minute `market` events and inspect `market_rejected`,
+`market_unavailable` and `worker_failed`.
+Schema 2 market and rejected observations are accepted by this analyzer. Schema 1 output
 from the previous design is intentionally not mixed into the new experiment.
 
 Plan four weeks from healthy collection, with the first week used to verify data

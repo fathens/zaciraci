@@ -17,7 +17,18 @@ BASELINE_BUCKETS = 672
 MIN_BASELINE_BUCKETS = 96
 
 
-def decode(line):
+def decode(line, strict=False):
+    try:
+        return decode_payload(line)
+    except (ValueError, TypeError, RecursionError):
+        if strict:
+            raise
+        return None
+
+
+def decode_payload(line):
+    if len(line) > 65536:
+        return None
     payload = json.loads(line)
     if not isinstance(payload, dict):
         return None
@@ -34,7 +45,20 @@ def decode(line):
             payload = json.loads(payload)
     if not isinstance(payload, dict):
         return None
-    if payload.get("schema_version") == 2 and isinstance(payload.get("details"), dict):
+    if (
+        payload.get("schema_version") == 2
+        and isinstance(payload.get("details"), dict)
+        and isinstance(payload.get("event"), str)
+    ):
+        if (
+            len(
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
+                    "utf-8"
+                )
+            )
+            > 8192
+        ):
+            return None
         return payload
     return None
 
@@ -62,6 +86,7 @@ def normalize(raw, max_pool_age=30):
     if not all(0 < amount < 2**128 for amount in (near_raw, token_raw)):
         raise ValueError("reserve range")
     prices = []
+    spreads = []
     for field, symbol in (("btc", "BTCUSDT"), ("near", "NEARUSDT")):
         sample = raw[field]
         bid, ask = (Decimal(sample["book"][key]) for key in ("bidPrice", "askPrice"))
@@ -75,15 +100,24 @@ def normalize(raw, max_pool_age=30):
         ):
             raise ValueError("book retrieval age")
         prices.append((bid + ask) / 2)
+        spreads.append(float((ask - bid) / prices[-1] * 10000))
     fair = prices[0] / prices[1]
     mid = Decimal(near_raw) * WBTC_UNITS / (Decimal(token_raw) * NEAR_UNITS)
+    fair_float = float(fair)
+    deviation = math.log(float(mid / fair)) * 10000
+    if not math.isfinite(fair_float) or fair_float <= 0 or not math.isfinite(deviation):
+        raise ValueError("Non-finite derived price")
     return dict(
         time=now,
         near=near_raw,
         token=token_raw,
         fee=pool["total_fee"],
-        deviation=math.log(float(mid / fair)) * 10000,
+        deviation=deviation,
         relative=None,
+        fair=fair_float,
+        pool_age_seconds=(raw["observed_at_ms"] - raw["pool_timestamp_ms"]) / 1000,
+        btc_spread_bps=spreads[0],
+        near_spread_bps=spreads[1],
     )
 
 
@@ -93,8 +127,10 @@ def prepare(events, max_pool_age=30):
     counts = Counter()
     for event in events:
         counts[event["event"]] += 1
-        if event["event"] != "market":
+        if event["event"] not in ("market", "market_rejected"):
             continue
+        if event["event"] == "market_rejected":
+            counts["rejected:" + str(event["details"].get("reason", "unknown"))] += 1
         try:
             sample = normalize(event["details"]["observation"], max_pool_age)
         except (ValueError, KeyError, TypeError, ArithmeticError):
@@ -149,10 +185,12 @@ def compare(window, size, buy, cap):
     )
     release = None
     immediate = None
+    immediate_fair = None
     for sample in window:
         elapsed = sample["time"] - start
         if immediate is None and elapsed >= 900:
             immediate = quote(sample, amount, buy)
+            immediate_fair = sample.get("fair")
         if release is None:
             relative = sample["relative"]
             if cap and relative is None:
@@ -180,6 +218,15 @@ def compare(window, size, buy, cap):
                 input_raw=str(amount),
                 immediate_output_raw=str(immediate[0]),
                 delayed_output_raw=str(delayed[0]),
+                drift_adjusted_bps=(
+                    (
+                        math.log(delayed[0] / immediate[0])
+                        - (-1 if buy else 1) * math.log(sample["fair"] / immediate_fair)
+                    )
+                    * 10000
+                    if immediate_fair is not None and sample.get("fair") is not None
+                    else None
+                ),
             )
     return dict(status="incomplete_execution")
 
@@ -195,6 +242,15 @@ def summarize(rows):
     result = dict(
         status_counts=dict(Counter(row["status"] for row in rows)),
         days=len(daily),
+        nominal_three_day_blocks=len(daily) / 3,
+        uncertainty_note="Exploratory three-day block percentile interval; few blocks, not guaranteed coverage",
+        mean_drift_adjusted_bps=statistics.mean(
+            row["drift_adjusted_bps"]
+            for row in complete
+            if row.get("drift_adjusted_bps") is not None
+        )
+        if any(row.get("drift_adjusted_bps") is not None for row in complete)
+        else None,
         mean_bps=statistics.mean(values) if values else None,
         median_bps=statistics.median(values) if values else None,
         worst_bps=min(values) if values else None,
@@ -247,19 +303,75 @@ def summarize(rows):
     return result
 
 
+def own_trade_index(document):
+    if document is None:
+        return [], None, None
+    sender = document["sender"]
+    start, end = document["covered_from_ms"] / 1000, document["covered_until_ms"] / 1000
+    if (
+        not isinstance(sender, str)
+        or not sender
+        or not math.isfinite(start)
+        or not math.isfinite(end)
+        or start > end
+    ):
+        raise ValueError("Invalid own-trade sender or coverage")
+    timestamps = []
+    for trade in document["trades"]:
+        timestamp = trade["timestamp_ms"] / 1000
+        if not math.isfinite(timestamp) or not start <= timestamp <= end:
+            raise ValueError("Own trade outside declared coverage")
+        if not isinstance(trade["pools"], list) or not all(
+            type(pool) is int for pool in trade["pools"]
+        ):
+            raise ValueError("Own-trade pools must be integer IDs")
+        if trade["sender"] == sender and 974 in trade["pools"]:
+            timestamps.append(timestamp)
+    return sorted(timestamps), start, end
+
+
 def analyze(
     events,
     sizes=(Decimal(1), Decimal(5), Decimal(10), Decimal(20)),
     window_minutes=150,
     max_pool_age=30,
+    max_gap=120,
+    own_trades=None,
 ):
-    if window_minutes < 150 or any(not size.is_finite() or size <= 0 for size in sizes):
+    if (
+        window_minutes < 150
+        or not math.isfinite(max_gap)
+        or max_gap <= 0
+        or not math.isfinite(max_pool_age)
+        or max_pool_age < 0
+        or any(not size.is_finite() or size <= 0 for size in sizes)
+    ):
         raise ValueError("Require a >=150 minute window and positive finite sizes")
+    events = list(events)
     samples, counts = prepare(events, max_pool_age)
+    own_times, covered_from, covered_until = own_trade_index(own_trades)
+    schedule_times = []
+    for item in events:
+        if item.get("event") not in ("market", "market_rejected", "market_unavailable"):
+            continue
+        details = item["details"]
+        observation = details.get("observation")
+        timestamp = details.get("scheduled_at_ms")
+        if timestamp is None and isinstance(observation, dict):
+            timestamp = observation.get("observed_at_ms")
+        schedule_times.append(timestamp)
+    schedule_times = [
+        value / 1000
+        for value in schedule_times
+        if isinstance(value, (int, float)) and math.isfinite(value)
+    ]
     times = [sample["time"] for sample in samples]
     rows = []
-    if samples:
-        for hour in range(math.ceil(times[0] / 3600), math.floor(times[-1] / 3600) + 1):
+    if schedule_times:
+        for hour in range(
+            math.ceil(min(schedule_times) / 3600),
+            math.floor(max(schedule_times) / 3600) + 1,
+        ):
             target = hour * 3600
             position = bisect_left(times, target)
             status = None
@@ -275,12 +387,33 @@ def analyze(
                 ):
                     status = "incomplete_window"
                 elif any(
-                    later["time"] - earlier["time"] > 120
+                    later["time"] - earlier["time"] > max_gap
                     for earlier, later in zip(window, window[1:])
                 ):
                     status = "market_gap"
                 elif any(sample["relative"] is None for sample in window):
                     status = "baseline_warmup"
+            start = window[0]["time"] if window else target
+            finish = start + window_minutes * 60 + 120
+            own_status = "unknown"
+            if any(start <= timestamp <= finish for timestamp in own_times):
+                own_status = "present"
+            elif (
+                covered_from is not None
+                and covered_from <= start
+                and covered_until >= finish
+            ):
+                own_status = "absent_in_covered_window"
+            relative = window[0].get("relative") if window else None
+            relative_bin = (
+                "unknown"
+                if relative is None
+                else "0-10"
+                if abs(relative) <= 10
+                else "10-30"
+                if abs(relative) <= 30
+                else ">30"
+            )
             for size in sizes:
                 for buy in (True, False):
                     for cap in (0, 30, 60, 120):
@@ -295,14 +428,16 @@ def analyze(
                                 size_near=str(size),
                                 side="buy" if buy else "sell",
                                 cap_minutes=cap,
+                                own_trade_status=own_status,
+                                relative_bin=relative_bin,
                                 **outcome,
                             )
                         )
     groups = defaultdict(list)
     for row in rows:
-        groups[(row["size_near"], row["cap_minutes"])].append(row)
+        groups[(row["size_near"], row["cap_minutes"], row["side"])].append(row)
     reports = []
-    for (size, cap), selected in groups.items():
+    for (size, cap, side), selected in groups.items():
         for subset in ("all_hours", "near_00utc"):
             group = (
                 selected
@@ -314,15 +449,59 @@ def analyze(
                     in (23, 0, 1)
                 ]
             )
-            reports.append(
-                dict(size_near=size, cap_minutes=cap, subset=subset, **summarize(group))
-            )
+            for cohort in ("all", "no_observed_own_trade"):
+                cohort_rows = (
+                    group
+                    if cohort == "all"
+                    else [
+                        row
+                        for row in group
+                        if row["own_trade_status"] == "absent_in_covered_window"
+                    ]
+                )
+                censoring = {}
+                for relative_bin in ("unknown", "0-10", "10-30", ">30"):
+                    selected_bin = [
+                        row
+                        for row in cohort_rows
+                        if row["relative_bin"] == relative_bin
+                    ]
+                    excluded = sum(row["status"] != "complete" for row in selected_bin)
+                    censoring[relative_bin] = dict(
+                        total=len(selected_bin),
+                        excluded=excluded,
+                        rate=excluded / len(selected_bin) if selected_bin else None,
+                    )
+                reports.append(
+                    dict(
+                        size_near=size,
+                        cap_minutes=cap,
+                        side=side,
+                        subset=subset,
+                        cohort=cohort,
+                        censoring_by_absolute_relative_bps=censoring,
+                        own_trade_counts=dict(
+                            Counter(row["own_trade_status"] for row in cohort_rows)
+                        ),
+                        **summarize(cohort_rows),
+                    )
+                )
     return dict(
         schema_version=2,
         observation_counts=counts,
         valid_observations=len(samples),
         window_minutes=window_minutes,
         max_pool_age_seconds=max_pool_age,
+        max_gap_seconds=max_gap,
+        diagnostics={
+            field: dict(
+                median=statistics.median(sample[field] for sample in samples),
+                maximum=max(sample[field] for sample in samples),
+            )
+            if samples
+            else None
+            for field in ("pool_age_seconds", "btc_spread_bps", "near_spread_bps")
+        },
         reports=reports,
         orders=rows,
         limitations=[
@@ -331,6 +510,8 @@ def analyze(
             "Overlapping orders are not independent; uncertainty uses circular three-calendar-day blocks, minimum 14 observed days",
             "Integer output plus fractional diagnostic; size sweeps do not prove available capacity",
             "Observed reserves include all real trades; hypothetical orders do not change the reserve path",
+            "Own-trade exclusion covers only supplied complete intervals; earlier trades can still affect reserves and baseline",
+            "Drift diagnostic uses log output ratios, with buy sign -1 and sell sign +1; it is not realized alpha",
             "Book retrieval timestamps are not exchange event timestamps; reference skew and staleness remain possible",
             "Parameter sweeps are exploratory and require a new frozen holdout",
         ],
@@ -343,19 +524,34 @@ def main():
     parser.add_argument("--sizes", default="1,5,10,20")
     parser.add_argument("--window-minutes", type=int, default=150)
     parser.add_argument("--max-pool-age", type=int, default=30)
+    parser.add_argument("--max-gap", type=float, default=120)
+    parser.add_argument(
+        "--own-trades", help="JSON export with sender, coverage and pool-tagged trades"
+    )
     args = parser.parse_args()
     events = []
     for path in args.logs:
-        with open(path) as handle:
+        with open(path, encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 if line.strip():
                     event = decode(line)
                     if event is not None:
                         events.append(event)
     sizes = tuple(Decimal(size) for size in args.sizes.split(","))
+    own_trades = None
+    if args.own_trades:
+        with open(args.own_trades, encoding="utf-8") as handle:
+            own_trades = json.load(handle)
     print(
         json.dumps(
-            analyze(events, sizes, args.window_minutes, args.max_pool_age),
+            analyze(
+                events,
+                sizes,
+                args.window_minutes,
+                args.max_pool_age,
+                args.max_gap,
+                own_trades,
+            ),
             indent=2,
             allow_nan=False,
         )
