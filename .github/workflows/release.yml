@@ -190,7 +190,8 @@ jobs:
           NEXT: ${{ steps.version.outputs.next }}
           PREVIOUS_TAG: ${{ steps.version.outputs.previous_tag }}
         run: |
-          args=(--verify-tag --title "$NEXT" --generate-notes)
+          # The tag already exists, so --target only sets the release metadata; point it at main.
+          args=(--verify-tag --target main --title "$NEXT" --generate-notes)
           if [ -n "$PREVIOUS_TAG" ]; then
             args+=(--notes-start-tag "$PREVIOUS_TAG")
           fi
