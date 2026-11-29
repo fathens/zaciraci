@@ -1,6 +1,7 @@
 import copy
 from decimal import Decimal
 import json
+import math
 import unittest
 from pathlib import Path
 
@@ -193,6 +194,14 @@ class AnalysisTests(unittest.TestCase):
             Path(__file__).with_name("observation_fixture.json").read_text()
         )
         self.assertEqual(normalize(fixture["details"]["observation"])["fair"], 1)
+        rejected = json.loads(
+            Path(__file__).with_name("rejected_fixture.json").read_text()
+        )
+        self.assertEqual(rejected["details"]["reason"], "pool_age")
+        self.assertEqual(rejected["details"]["scheduled_at_ms"], 1000000)
+        samples, counts = prepare([rejected], max_pool_age=122)
+        self.assertEqual(len(samples), 1)
+        self.assertEqual(counts["rejected:pool_age"], 1)
         for line in (
             "{",
             '{"shadow_market_event":"{"}',
@@ -267,6 +276,141 @@ class AnalysisTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             analyze([], max_gap=0)
+
+    def test_capture_requires_wrapper_and_counts_oversized_events(self):
+        raw = event(0)
+        self.assertIsNone(decode(json.dumps(raw), strict=True, require_wrapper=True))
+        self.assertEqual(
+            decode(
+                json.dumps({"shadow_market_event": raw}),
+                strict=True,
+                require_wrapper=True,
+            ),
+            raw,
+        )
+        for line in (
+            "x" * 65537,
+            json.dumps({"shadow_market_event": {**raw, "padding": "x" * 8192}}),
+        ):
+            with self.assertRaises(ValueError):
+                decode(line, strict=True, require_wrapper=True)
+            self.assertIsNone(decode(line))
+
+    def test_own_lookback_excludes_prior_trade_and_requires_coverage(self):
+        events = [event(minute * 60) for minute in range(1801)]
+        document = dict(
+            sender="bot.near",
+            covered_from_ms=0,
+            covered_until_ms=1800 * 60000,
+            trades=[
+                dict(sender="bot.near", timestamp_ms=24 * 3600000 + 300000, pools=[974])
+            ],
+        )
+        result = analyze(events, sizes=(Decimal(1),), own_trades=document)
+        rows = [row for row in result["orders"] if row["time"] == 25 * 3600]
+        self.assertTrue(all(row["own_trade_status"] == "present" for row in rows))
+        document["trades"] = []
+        document["covered_from_ms"] = 24 * 3600000
+        rows = analyze(events, sizes=(Decimal(1),), own_trades=document)["orders"]
+        self.assertTrue(
+            all(
+                row["own_trade_status"] == "unknown"
+                for row in rows
+                if row["time"] == 25 * 3600
+            )
+        )
+        document["trades"] = [dict(sender="bot.near", timestamp_ms=0, pools=[974])]
+        with self.assertRaises(ValueError):
+            analyze(events, own_trades=document)
+
+    def test_missing_start_uses_only_recent_prior_relative(self):
+        events = [
+            event(minute * 60) for minute in range(1801) if not 1500 <= minute <= 1504
+        ]
+        rows = analyze(events, sizes=(Decimal(1),))["orders"]
+        selected = [row for row in rows if row["time"] == 25 * 3600]
+        self.assertTrue(
+            all(row["status"] == "missing_scheduled_start" for row in selected)
+        )
+        self.assertTrue(
+            all(
+                row["relative_source"] == "prior_observation_proxy"
+                and row["relative_proxy_age_seconds"] == 60
+                for row in selected
+            )
+        )
+        events = [
+            item
+            for item in events
+            if item["details"]["observation"]["observed_at_ms"] < 1484 * 60000
+            or item["details"]["observation"]["observed_at_ms"] > 1504 * 60000
+        ]
+        selected = [
+            row
+            for row in analyze(events, sizes=(Decimal(1),))["orders"]
+            if row["time"] == 25 * 3600
+        ]
+        self.assertTrue(all(row["relative_bin"] == "unknown" for row in selected))
+
+    def test_disabled_intervals_are_not_censored_or_bridged(self):
+        events = [event(minute * 60) for minute in range(2101)]
+        for name, minute in (
+            ("collection_disabled", 1500),
+            ("collection_enabled", 1680),
+        ):
+            events.append(
+                dict(event=name, details=dict(effective_at_ms=minute * 60000))
+            )
+        result = analyze(events, sizes=(Decimal(1),))
+        self.assertGreater(result["excluded_disabled_windows"], 0)
+        self.assertFalse(
+            any(23 * 3600 <= row["time"] < 28 * 3600 for row in result["orders"])
+        )
+        self.assertTrue(any(row["time"] == 28 * 3600 for row in result["orders"]))
+
+    def test_default_gap_tolerates_one_missed_tick_with_latency_jitter(self):
+        events = [event(minute * 60) for minute in range(1801) if minute != 1501]
+        for item in events:
+            raw = item["details"]["observation"]
+            if raw["observed_at_ms"] == 1502 * 60000:
+                raw["observed_at_ms"] += 3000
+        strict = analyze(events, sizes=(Decimal(1),), max_gap=120)
+        default = analyze(events, sizes=(Decimal(1),))
+        self.assertGreater(
+            sum(row["status"] == "market_gap" for row in strict["orders"]),
+            sum(row["status"] == "market_gap" for row in default["orders"]),
+        )
+
+    def test_drift_summary_uses_same_bootstrap_and_fractional_output(self):
+        rows = [
+            dict(
+                time=day * 86400,
+                status="complete",
+                improvement_bps=5,
+                drift_adjusted_bps=2,
+                fractional_improvement_bps=5,
+                output_unit_bps=1,
+            )
+            for day in range(15)
+        ]
+        summary = summarize(rows, "drift_adjusted_bps")
+        self.assertEqual(summary["median_bps"], 2)
+        self.assertEqual(summary["block_bootstrap_ci95_bps"], [2, 2])
+        window = [
+            dict(
+                time=minute * 60,
+                near=1000 * 10**24,
+                token=1000,
+                fee=0,
+                relative=20,
+                fair=1,
+            )
+            for minute in range(151)
+        ]
+        window[135]["token"] = 1001
+        result = compare(window, Decimal(10), True, 120)
+        expected = math.log(1001 / 1000) * 10000
+        self.assertAlmostEqual(result["drift_adjusted_bps"], expected)
 
 
 if __name__ == "__main__":

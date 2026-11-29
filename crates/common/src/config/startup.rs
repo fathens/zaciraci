@@ -51,6 +51,8 @@ pub struct StartupConfig {
     /// collector. Empty when the collector is not configured; the
     /// collector refuses to start without it.
     pub nearblocks_api_key: SecretString,
+    /// Mainnet research RPC secret; empty emits market_unavailable when enabled.
+    /// Remove or renew with the research collector by 2027-01-31.
     pub wbtc_shadow_rpc_url: SecretString,
 }
 

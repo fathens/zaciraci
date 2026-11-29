@@ -1,6 +1,7 @@
+//! Mainnet-only, opt-in WBTC market research; no order execution.
+//! Remove or renew by 2027-01-31. Runbook: research/wbtc_shadow/README.md.
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD};
-use blockchain::ref_finance::token_account::WNEAR_TOKEN;
 use chrono::Utc;
 use common::config::{ConfigAccess, ConfigResolver};
 use common::types::TokenAccount;
@@ -11,6 +12,9 @@ use serde_json::{Value, json};
 use std::{convert::Infallible, net::IpAddr, sync::LazyLock, time::Duration};
 
 const POOL_ID: u32 = 974;
+const REF_CONTRACT: &str = "v2.ref-finance.near";
+static WNEAR_MAINNET: LazyLock<TokenAccount> =
+    LazyLock::new(|| "wrap.near".parse().expect("mainnet wrapped NEAR account"));
 const WBTC: &str = "2260fac5e5542a773aa44fbcfedf7c193bc2c599.factory.bridge.near";
 static WBTC_TOKEN: LazyLock<TokenAccount> = LazyLock::new(|| WBTC.parse().expect("WBTC account"));
 const BODY_LIMIT: usize = 64 * 1024;
@@ -198,8 +202,8 @@ fn assemble(
     now: i64,
 ) -> Result<Observation> {
     let near_index = match pool.token_account_ids.as_slice() {
-        [near, btc] if near == &*WNEAR_TOKEN && btc == &*WBTC_TOKEN => Some(0),
-        [btc, near] if near == &*WNEAR_TOKEN && btc == &*WBTC_TOKEN => Some(1),
+        [first, second] if first == &*WNEAR_MAINNET && second == &*WBTC_TOKEN => Some(0),
+        [first, second] if first == &*WBTC_TOKEN && second == &*WNEAR_MAINNET => Some(1),
         _ => None,
     };
     Ok(Observation {
@@ -307,7 +311,7 @@ fn observation_event(
 
 async fn market(client: &reqwest::Client, url: &reqwest::Url, cex: &str) -> Result<Observation> {
     let args = BASE64_STANDARD.encode(serde_json::to_vec(&json!({"pool_id": POOL_ID}))?);
-    let call: CallResult = rpc(client, url, "query", json!({"request_type": "call_function", "finality": "final", "account_id": "v2.ref-finance.near", "method_name": "get_pool", "args_base64": args})).await?;
+    let call: CallResult = rpc(client, url, "query", json!({"request_type": "call_function", "finality": "final", "account_id": REF_CONTRACT, "method_name": "get_pool", "args_base64": args})).await?;
     let pool = serde_json::from_slice(&call.result)?;
     let block: Block = rpc(client, url, "block", json!({"block_id": call.block_hash})).await?;
     ensure!(block.header.hash == call.block_hash, "Block hash mismatch");
@@ -338,6 +342,27 @@ async fn tick(
     Ok(Some(observation))
 }
 
+fn collection_transition(previous: &mut Option<bool>, enabled: bool) -> Option<&'static str> {
+    if *previous == Some(enabled) {
+        return None;
+    }
+    *previous = Some(enabled);
+    Some(if enabled {
+        "collection_enabled"
+    } else {
+        "collection_disabled"
+    })
+}
+
+fn record_collection_state(previous: &mut Option<bool>, enabled: bool, session: &str) {
+    if let Some(event) = collection_transition(previous, enabled) {
+        emit(
+            event,
+            json!({"session_id":session, "effective_at_ms":Utc::now().timestamp_millis()}),
+        );
+    }
+}
+
 async fn run(cfg: ConfigResolver) -> Result<Infallible> {
     let startup = common::config::startup::get();
     let trading: Vec<_> = startup
@@ -358,11 +383,13 @@ async fn run(cfg: ConfigResolver) -> Result<Infallible> {
     let anchor = tokio::time::Instant::now();
     let anchor_ms = Utc::now().timestamp_millis();
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut collection_state = None;
     loop {
         let scheduled = interval.tick().await;
         let scheduled_at_ms =
             anchor_ms + scheduled.saturating_duration_since(anchor).as_millis() as i64;
         let requested_at_ms = Utc::now().timestamp_millis();
+        record_collection_state(&mut collection_state, cfg.wbtc_shadow_enabled(), &session);
         match tick(
             &client,
             &cfg,
@@ -382,6 +409,7 @@ async fn run(cfg: ConfigResolver) -> Result<Infallible> {
                 json!({"session_id": session, "scheduled_at_ms":scheduled_at_ms, "requested_at_ms":requested_at_ms, "error": bounded_error(&error)}),
             ),
         }
+        record_collection_state(&mut collection_state, cfg.wbtc_shadow_enabled(), &session);
     }
 }
 

@@ -75,57 +75,117 @@ fn raw_observation_preserves_reserves_and_books_without_derived_prices() {
 
 #[test]
 fn rejects_wrong_pools_timestamps_and_prices() {
+    type Case = (&'static str, fn(&mut Observation), Rejection);
+    let cases: &[Case] = &[
+        (
+            "kind",
+            |obs| obs.pool.pool_kind = "STABLE_SWAP".into(),
+            Rejection::PoolConfiguration,
+        ),
+        (
+            "amounts",
+            |obs| {
+                obs.pool.amounts.pop();
+            },
+            Rejection::PoolConfiguration,
+        ),
+        (
+            "fee",
+            |obs| obs.pool.total_fee = 10000,
+            Rejection::PoolConfiguration,
+        ),
+        (
+            "tokens",
+            |obs| obs.near_index = None,
+            Rejection::PoolConfiguration,
+        ),
+        (
+            "reserve",
+            |obs| obs.pool.amounts[0].0 = 0,
+            Rejection::EmptyReserve,
+        ),
+        (
+            "old pool",
+            |obs| obs.pool_timestamp_ms -= 120001,
+            Rejection::PoolAge,
+        ),
+        (
+            "future pool",
+            |obs| obs.pool_timestamp_ms += 1,
+            Rejection::PoolAge,
+        ),
+        (
+            "symbol",
+            |obs| obs.btc.book.symbol = "OTHER".into(),
+            Rejection::BookSymbol,
+        ),
+        (
+            "nan",
+            |obs| obs.btc.book.bid = "NaN".into(),
+            Rejection::BookPrice,
+        ),
+        (
+            "crossed",
+            |obs| obs.btc.book.ask = "9".into(),
+            Rejection::BookPrice,
+        ),
+        (
+            "zero",
+            |obs| obs.btc.book.bid = "0".into(),
+            Rejection::BookPrice,
+        ),
+        (
+            "non-numeric",
+            |obs| obs.btc.book.bid = "invalid".into(),
+            Rejection::BookPrice,
+        ),
+        (
+            "future book",
+            |obs| obs.btc.received_at_ms += 1,
+            Rejection::BookAge,
+        ),
+        (
+            "slow book",
+            |obs| obs.btc.requested_at_ms -= 5000,
+            Rejection::BookAge,
+        ),
+        (
+            "old book",
+            |obs| {
+                obs.btc.received_at_ms -= 5001;
+                obs.btc.requested_at_ms -= 5001;
+            },
+            Rejection::BookAge,
+        ),
+    ];
     let now = 1_000_000;
-    for mutation in 0..6 {
+    for (name, mutate, expected) in cases {
+        let mut observation = assemble(
+            pool(),
+            header(now),
+            timed("BTCUSDT", now),
+            timed("NEARUSDT", now),
+            now,
+        )
+        .unwrap();
+        mutate(&mut observation);
+        assert_eq!(validate_observation(&observation), Err(*expected), "{name}");
+    }
+    for index in [0, 1] {
         let mut invalid = pool();
-        match mutation {
-            0 => invalid.pool_kind = "STABLE_SWAP".into(),
-            1 => {
-                invalid.amounts.pop();
-            }
-            2 => invalid.total_fee = 10000,
-            3 => invalid.amounts[0].0 = 0,
-            4 => invalid.token_account_ids[0] = "wrong.near".parse().unwrap(),
-            _ => invalid.token_account_ids[1] = "wrong.near".parse().unwrap(),
-        }
-        assert!(
-            evaluate(
-                invalid,
-                header(now),
-                timed("BTCUSDT", now),
-                timed("NEARUSDT", now),
-                now
-            )
-            .is_err()
+        invalid.token_account_ids[index] = "wrong.near".parse().unwrap();
+        let observation = assemble(
+            invalid,
+            header(now),
+            timed("BTCUSDT", now),
+            timed("NEARUSDT", now),
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            validate_observation(&observation),
+            Err(Rejection::PoolConfiguration)
         );
-    }
-    for timestamp in [now - 120001, now + 1] {
-        assert!(
-            evaluate(
-                pool(),
-                header(timestamp),
-                timed("BTCUSDT", now),
-                timed("NEARUSDT", now),
-                now
-            )
-            .is_err()
-        );
-    }
-    for mutation in 0..7 {
-        let mut btc = timed("BTCUSDT", now);
-        match mutation {
-            0 => btc.book.bid = "NaN".into(),
-            1 => btc.book.ask = "9".into(),
-            2 => btc.book.symbol = "OTHER".into(),
-            3 => btc.received_at_ms = now + 1,
-            4 => btc.requested_at_ms = now - 5001,
-            5 => {
-                btc.received_at_ms = now - 5001;
-                btc.requested_at_ms = now - 5100;
-            }
-            _ => btc.book.bid = "0".into(),
-        }
-        assert!(evaluate(pool(), header(now), btc, timed("NEARUSDT", now), now).is_err());
     }
 }
 
@@ -191,6 +251,12 @@ fn rejected_observations_preserve_raw_data_with_bounded_events() {
     assert_eq!(validate_observation(&observation), Err(Rejection::PoolAge));
     let (event, details) = observation_event(&observation, "fixture", now, now);
     assert_eq!(event, "market_rejected");
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../research/wbtc_shadow/rejected_fixture.json"
+    ))
+    .unwrap();
+    assert_eq!(event, fixture["event"]);
+    assert_eq!(details, fixture["details"]);
     assert_eq!(details["reason"], "pool_age");
     assert!(details.get("observation").is_some());
     observation.btc.book.bid = "1".repeat(65);
@@ -219,12 +285,34 @@ fn validation_accepts_boundaries_and_matches_shared_fixture() {
         serde_json::to_value(&observation).unwrap(),
         fixture["details"]["observation"]
     );
+    let (event, details) = observation_event(&observation, "fixture", now, now);
+    assert_eq!(event, fixture["event"]);
+    assert_eq!(details, fixture["details"]);
     observation.pool_timestamp_ms = now - 120000;
     observation.btc.requested_at_ms = now - 5000;
     observation.pool.total_fee = 9999;
     assert_eq!(validate_observation(&observation), Ok(()));
     observation.btc.requested_at_ms -= 1;
     assert_eq!(validate_observation(&observation), Err(Rejection::BookAge));
+}
+
+#[test]
+fn collection_events_only_mark_initial_state_and_changes() {
+    let mut previous = None;
+    assert_eq!(
+        collection_transition(&mut previous, false),
+        Some("collection_disabled")
+    );
+    assert_eq!(collection_transition(&mut previous, false), None);
+    assert_eq!(
+        collection_transition(&mut previous, true),
+        Some("collection_enabled")
+    );
+    assert_eq!(collection_transition(&mut previous, true), None);
+    assert_eq!(
+        collection_transition(&mut previous, false),
+        Some("collection_disabled")
+    );
 }
 
 #[tokio::test]

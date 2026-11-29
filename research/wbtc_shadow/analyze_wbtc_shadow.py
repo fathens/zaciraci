@@ -17,18 +17,18 @@ BASELINE_BUCKETS = 672
 MIN_BASELINE_BUCKETS = 96
 
 
-def decode(line, strict=False):
+def decode(line, strict=False, require_wrapper=False):
     try:
-        return decode_payload(line)
+        return decode_payload(line, require_wrapper)
     except (ValueError, TypeError, RecursionError):
         if strict:
             raise
         return None
 
 
-def decode_payload(line):
+def decode_payload(line, require_wrapper=False):
     if len(line) > 65536:
-        return None
+        raise ValueError("Log line exceeds size limit")
     payload = json.loads(line)
     if not isinstance(payload, dict):
         return None
@@ -38,6 +38,8 @@ def decode_payload(line):
         except ValueError:
             return None
     if not isinstance(payload, dict):
+        return None
+    if require_wrapper and "shadow_market_event" not in payload:
         return None
     if "shadow_market_event" in payload:
         payload = payload["shadow_market_event"]
@@ -58,7 +60,7 @@ def decode_payload(line):
             )
             > 8192
         ):
-            return None
+            raise ValueError("Research event exceeds size limit")
         return payload
     return None
 
@@ -220,7 +222,7 @@ def compare(window, size, buy, cap):
                 delayed_output_raw=str(delayed[0]),
                 drift_adjusted_bps=(
                     (
-                        math.log(delayed[0] / immediate[0])
+                        math.log(float(delayed[1] / immediate[1]))
                         - (-1 if buy else 1) * math.log(sample["fair"] / immediate_fair)
                     )
                     * 10000
@@ -231,14 +233,18 @@ def compare(window, size, buy, cap):
     return dict(status="incomplete_execution")
 
 
-def summarize(rows):
-    complete = [row for row in rows if row["status"] == "complete"]
-    values = [row["improvement_bps"] for row in complete]
+def summarize(rows, value_key="improvement_bps"):
+    complete = [
+        row
+        for row in rows
+        if row["status"] == "complete" and row.get(value_key) is not None
+    ]
+    values = [row[value_key] for row in complete]
     daily = defaultdict(list)
     for row in complete:
         daily[
             datetime.fromtimestamp(row["time"], timezone.utc).date().isoformat()
-        ].append(row["improvement_bps"])
+        ].append(row[value_key])
     result = dict(
         status_counts=dict(Counter(row["status"] for row in rows)),
         days=len(daily),
@@ -330,13 +336,36 @@ def own_trade_index(document):
     return sorted(timestamps), start, end
 
 
+def disabled_intervals(events):
+    changes = []
+    for event in events:
+        if event["event"] not in ("collection_enabled", "collection_disabled"):
+            continue
+        timestamp = event["details"].get("effective_at_ms")
+        if not isinstance(timestamp, (int, float)) or not math.isfinite(timestamp):
+            raise ValueError("Invalid collection transition timestamp")
+        changes.append((timestamp / 1000, event["event"] == "collection_enabled"))
+    intervals = []
+    disabled_since = None
+    for timestamp, enabled in sorted(set(changes)):
+        if enabled and disabled_since is not None:
+            intervals.append((disabled_since, timestamp))
+            disabled_since = None
+        elif not enabled and disabled_since is None:
+            disabled_since = timestamp
+    if disabled_since is not None:
+        intervals.append((disabled_since, math.inf))
+    return intervals
+
+
 def analyze(
     events,
     sizes=(Decimal(1), Decimal(5), Decimal(10), Decimal(20)),
     window_minutes=150,
     max_pool_age=30,
-    max_gap=120,
+    max_gap=180,
     own_trades=None,
+    own_lookback_minutes=120,
 ):
     if (
         window_minutes < 150
@@ -344,12 +373,16 @@ def analyze(
         or max_gap <= 0
         or not math.isfinite(max_pool_age)
         or max_pool_age < 0
+        or not math.isfinite(own_lookback_minutes)
+        or own_lookback_minutes < 0
         or any(not size.is_finite() or size <= 0 for size in sizes)
     ):
         raise ValueError("Require a >=150 minute window and positive finite sizes")
     events = list(events)
     samples, counts = prepare(events, max_pool_age)
     own_times, covered_from, covered_until = own_trade_index(own_trades)
+    disabled = disabled_intervals(events)
+    disabled_windows = 0
     schedule_times = []
     for item in events:
         if item.get("event") not in ("market", "market_rejected", "market_unavailable"):
@@ -373,6 +406,9 @@ def analyze(
             math.floor(max(schedule_times) / 3600) + 1,
         ):
             target = hour * 3600
+            if any(start <= target < end for start, end in disabled):
+                disabled_windows += 1
+                continue
             position = bisect_left(times, target)
             status = None
             if position == len(times) or times[position] - target > 120:
@@ -395,16 +431,34 @@ def analyze(
                     status = "baseline_warmup"
             start = window[0]["time"] if window else target
             finish = start + window_minutes * 60 + 120
+            if any(
+                disabled_start <= finish and disabled_end > target
+                for disabled_start, disabled_end in disabled
+            ):
+                disabled_windows += 1
+                continue
+            own_start = start - own_lookback_minutes * 60
             own_status = "unknown"
-            if any(start <= timestamp <= finish for timestamp in own_times):
+            if any(own_start <= timestamp <= finish for timestamp in own_times):
                 own_status = "present"
             elif (
                 covered_from is not None
-                and covered_from <= start
+                and covered_from <= own_start
                 and covered_until >= finish
             ):
                 own_status = "absent_in_covered_window"
             relative = window[0].get("relative") if window else None
+            relative_source = (
+                "initial_observation" if relative is not None else "unknown"
+            )
+            relative_age_seconds = None
+            if not window:
+                previous_position = bisect_left(times, target) - 1
+                if previous_position >= 0 and target - times[previous_position] <= 900:
+                    relative = samples[previous_position]["relative"]
+                    if relative is not None:
+                        relative_source = "prior_observation_proxy"
+                        relative_age_seconds = target - times[previous_position]
             relative_bin = (
                 "unknown"
                 if relative is None
@@ -430,6 +484,8 @@ def analyze(
                                 cap_minutes=cap,
                                 own_trade_status=own_status,
                                 relative_bin=relative_bin,
+                                relative_source=relative_source,
+                                relative_proxy_age_seconds=relative_age_seconds,
                                 **outcome,
                             )
                         )
@@ -483,6 +539,9 @@ def analyze(
                         own_trade_counts=dict(
                             Counter(row["own_trade_status"] for row in cohort_rows)
                         ),
+                        drift_adjusted_summary=summarize(
+                            cohort_rows, "drift_adjusted_bps"
+                        ),
                         **summarize(cohort_rows),
                     )
                 )
@@ -493,6 +552,8 @@ def analyze(
         window_minutes=window_minutes,
         max_pool_age_seconds=max_pool_age,
         max_gap_seconds=max_gap,
+        own_lookback_minutes=own_lookback_minutes,
+        excluded_disabled_windows=disabled_windows,
         diagnostics={
             field: dict(
                 median=statistics.median(sample[field] for sample in samples),
@@ -524,7 +585,8 @@ def main():
     parser.add_argument("--sizes", default="1,5,10,20")
     parser.add_argument("--window-minutes", type=int, default=150)
     parser.add_argument("--max-pool-age", type=int, default=30)
-    parser.add_argument("--max-gap", type=float, default=120)
+    parser.add_argument("--max-gap", type=float, default=180)
+    parser.add_argument("--own-lookback-minutes", type=float, default=120)
     parser.add_argument(
         "--own-trades", help="JSON export with sender, coverage and pool-tagged trades"
     )
@@ -551,6 +613,7 @@ def main():
                 args.max_pool_age,
                 args.max_gap,
                 own_trades,
+                args.own_lookback_minutes,
             ),
             indent=2,
             allow_nan=False,

@@ -1448,7 +1448,7 @@ define_typed_config! {
         default: false
     }
 
-    #[doc = "WBTC の研究用市場データ収集を有効にする（既定は無効）"]
+    /// WBTC の研究用市場データ収集を有効にする（既定は無効）
     fn wbtc_shadow_enabled() -> bool {
         key: "WBTC_SHADOW_ENABLED",
         default: false

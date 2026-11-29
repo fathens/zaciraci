@@ -36,7 +36,7 @@ def main():
         try:
             for line in process.stdout:
                 try:
-                    event = decode(line, strict=True)
+                    event = decode(line, strict=True, require_wrapper=True)
                 except (ValueError, TypeError, KeyError, RecursionError) as error:
                     decode_errors += 1
                     if decode_errors == 1:
