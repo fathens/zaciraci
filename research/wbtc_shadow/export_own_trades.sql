@@ -33,7 +33,7 @@ SELECT jsonb_build_object(
         )
         FROM ref_flow_trades AS trades
         WHERE trades.sender = bounds.sender
-          AND (974 = ANY(trades.pool_ids) OR trades.pool_ids IS NULL
+          AND (974 = ANY(trades.pool_ids)
                OR array_position(trades.pool_ids, NULL) IS NOT NULL)
           AND trades.block_time >= to_timestamp(bounds.from_ms / 1000.0) AT TIME ZONE 'UTC'
           AND trades.block_time <= to_timestamp(bounds.until_ms / 1000.0) AT TIME ZONE 'UTC'

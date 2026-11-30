@@ -40,6 +40,9 @@ python research/wbtc_shadow/capture_wbtc_logs.py --app zaciraci --directory /dur
 Verify minute `market` events and inspect `market_rejected`,
 `market_unavailable` and `worker_failed`.
 Check the first tick's `collection_enabled` or `collection_disabled` event too.
+Before analysis, inspect every `collection_diagnostics` count. Expected clean
+collection has all counts zero; investigate nonzero counts rather than silently
+treating missing logs as planned downtime.
 The worker is mainnet-only. Testnet emits `worker_skipped` with `mainnet_only`
 and starts no polling task, even when collection is enabled.
 Schema 2 market and rejected observations are accepted by this analyzer. Schema 1 output
@@ -62,7 +65,10 @@ directory, including fixtures and the SQL helper. The obsolete
 `crates/trade/WBTC_SHADOW.md` stub has already been removed; do not recreate it.
 Remove the Python CI step and unused trade reqwest/base64 dependencies
 only after checking other callers. Remove the deployed secret separately.
-Check remaining references with `git grep -ni wbtc_shadow` before retiring.
+Retirement is complete when `git grep -ni wbtc_shadow -- ':!Cargo.lock'` returns
+zero matches. Also remove the research-only `postgresql-client` installation
+(unless another caller needs it) and `WBTC_TEST_DATABASE_URL` from check.yml;
+these names are not found by that grep.
 
 ## Analysis
 
@@ -127,6 +133,20 @@ baseline; this filtering does not construct counterfactual reserves. In particul
 the bot's 00 UTC executions may contaminate the near-00UTC subset.
 
 Before interpreting results, run the required lookback sensitivity analysis:
+
+**Freeze before outcome inspection:** the following two analysis definitions
+remain open and are tracked in [issue #13](https://github.com/fathens/zaciraci/issues/13):
+
+1. The difference-cohort comparison and decision/withholding rule for lookback
+   sensitivity, accounting for dependent samples rather than CI overlap alone.
+2. Whether gap eligibility will use scheduled ticks, with an explicit allowed
+   missing-tick count and treatment of legacy logs. Current behavior uses observed
+   time gaps with a 180-second limit.
+
+Record decisions, rationale and applicable data before inspecting outcomes.
+Until these are frozen, restrict work to collection and data-quality checks, not
+strategy conclusions. Additional diagnostics and receipt-delay checks in issue
+#13 are separate improvements, not definition changes that require freezing.
 
 ```sh
 for minutes in 120 240 480 1440; do
@@ -292,12 +312,17 @@ The SQL integration test runs in CI against its isolated PostgreSQL service.
 Locally set `WBTC_TEST_DATABASE_URL` to a disposable test database to run it
 (otherwise it is skipped); it creates and drops its own uniquely named schema.
 Never point this test at production. Production export itself remains read-only.
+Apply the repository migrations to that disposable database first. Tests copy
+`public.ref_flow_txs` and `public.ref_flow_trades` with their actual CHECK/NOT NULL
+constraints and defaults; they do not create a simplified production schema.
 Use an explicit PostgreSQL URL with user, port and database on localhost,
 127.0.0.1 or ::1, without query parameters. The test strips inherited `PG*`
 settings, pins the loopback address, disables password-file lookup and passes
 passwords only via the child environment, never argv. In CI a missing URL fails.
-Do not use a local proxy to production as the test endpoint; loopback alone cannot
-prove that the server behind a port is disposable.
+The decoded user or database name must contain `test` (case-insensitive) to reject
+ordinary production proxy URLs. This is an additional guard, not proof of isolation:
+do not use a local proxy to production as the test endpoint, even if its user or
+database name happens to contain `test`.
 
 Rust tests use local HTTP mocks and pure validation fixtures for token orientation,
 prices, timestamps, body limits and typed RPC parsing. Python tests exercise causal

@@ -10,7 +10,7 @@ from unittest.mock import patch
 from analyze_wbtc_shadow import own_trade_index
 
 
-def test_connection(url):
+def isolated_conninfo(url):
     connection = urlsplit(url)
     if (
         connection.scheme not in ("postgres", "postgresql")
@@ -20,9 +20,15 @@ def test_connection(url):
         or not connection.username
         or not connection.port
         or not connection.path.lstrip("/")
+        or "test"
+        not in (
+            unquote(connection.username or "")
+            + "/"
+            + unquote(connection.path.lstrip("/"))
+        ).lower()
     ):
         raise ValueError(
-            "Require explicit loopback test URL with user, port, database and no query"
+            "Require explicit loopback URL with test in user or database, port and no query"
         )
     env = {key: value for key, value in os.environ.items() if not key.startswith("PG")}
     env["PGPASSWORD"] = unquote(connection.password or "")
@@ -59,7 +65,7 @@ class ConnectionTests(unittest.TestCase):
                 )
             },
         ):
-            conninfo, env = test_connection(
+            conninfo, env = isolated_conninfo(
                 "postgresql://tester:secret@localhost:5433/testdb"
             )
         self.assertEqual({key for key in env if key.startswith("PG")}, {"PGPASSWORD"})
@@ -70,14 +76,25 @@ class ConnectionTests(unittest.TestCase):
 
     def test_nonlocal_or_implicit_connections_are_rejected(self):
         for url in (
-            "postgresql://user@production:5432/db",
-            "postgresql:///db",
-            "postgresql://user@localhost/db",
-            "postgresql://user@localhost:5432/db?host=production",
-            "postgresql://user@localhost:5432/db?service=production",
+            "postgresql://tester@production:5432/testdb",
+            "postgresql:///testdb",
+            "postgresql://tester@localhost/testdb",
+            "postgresql://tester@localhost:5432/testdb?host=production",
+            "postgresql://tester@localhost:5432/testdb?service=production",
+            "postgresql://readonly@localhost:16380/zaciraci",
         ):
             with self.subTest(url=url), self.assertRaises(ValueError):
-                test_connection(url)
+                isolated_conninfo(url)
+
+    def test_test_marker_can_be_in_user_or_database(self):
+        for url in (
+            "postgresql://tester@localhost:5432/db",
+            "postgresql://user@127.0.0.1:5432/TEST_db",
+            "postgresql://user@[::1]:5432/%74estdb",
+        ):
+            with self.subTest(url=url):
+                conninfo, _ = isolated_conninfo(url)
+                self.assertIn("hostaddr=", conninfo)
 
 
 class ExportTests(unittest.TestCase):
@@ -88,7 +105,7 @@ class ExportTests(unittest.TestCase):
             if os.environ.get("CI") == "true":
                 self.fail("CI requires WBTC_TEST_DATABASE_URL")
             self.skipTest("requires isolated test PostgreSQL")
-        conninfo, env = test_connection(url)
+        conninfo, env = isolated_conninfo(url)
 
         def psql(*args, sql=None):
             return subprocess.run(
@@ -115,13 +132,15 @@ class ExportTests(unittest.TestCase):
         try:
             psql(
                 sql="""
-                CREATE TABLE ref_flow_txs (block_time timestamp, enriched_at timestamp,
-                                          attempts smallint DEFAULT 0, trade_count smallint);
-                CREATE TABLE ref_flow_trades
-                  (receipt_id text, block_time timestamp, sender text, pool_ids int[]);
-                INSERT INTO ref_flow_txs (block_time, enriched_at) VALUES ('1970-01-01 00:00:01', NULL);
-                INSERT INTO ref_flow_trades VALUES
-                  ('known', '1970-01-01 00:00:01', 'bot.near', ARRAY[974]);
+                CREATE TABLE ref_flow_txs (LIKE public.ref_flow_txs INCLUDING CONSTRAINTS INCLUDING DEFAULTS);
+                CREATE TABLE ref_flow_trades (LIKE public.ref_flow_trades INCLUDING CONSTRAINTS INCLUDING DEFAULTS);
+                INSERT INTO ref_flow_txs (tx_hash, block_time) VALUES ('known_tx', '1970-01-01 00:00:01');
+                INSERT INTO ref_flow_trades
+                  (receipt_id, tx_hash, block_height, block_time, sender, route, pool_ids,
+                   hop_tokens_in, hop_tokens_out, hop_amounts_in, hop_amounts_out,
+                   token_in, amount_in, token_out, amount_out)
+                VALUES ('known', 'known_tx', 1, '1970-01-01 00:00:01', 'bot.near', 'swap', ARRAY[974],
+                        ARRAY['near'], ARRAY['btc'], ARRAY[1], ARRAY[1], 'near', 1, 'btc', 1);
             """
             )
 
@@ -144,15 +163,17 @@ class ExportTests(unittest.TestCase):
             self.assertIsNone(incomplete["covered_from_ms"])
             self.assertEqual(own_trade_index(incomplete), ([1], None, None))
             psql(
-                sql="UPDATE ref_flow_txs SET enriched_at = '1970-01-02'; "
-                "INSERT INTO ref_flow_txs (block_time, enriched_at) VALUES ('1970-01-02', NULL)"
+                sql="UPDATE ref_flow_txs SET enriched_at = '1970-01-02', trade_count=1; "
+                "INSERT INTO ref_flow_txs (tx_hash, block_time) VALUES ('outside', '1970-01-02'); "
+                "INSERT INTO ref_flow_txs (tx_hash, block_time, enriched_at, trade_count) "
+                "VALUES ('zero', '1970-01-01 00:00:02', '1970-01-02', 0)"
             )
             complete = export()
             self.assertEqual(complete["pending_enrichment_count"], 0)
             self.assertEqual(own_trade_index(complete), ([1], 0, 10))
             for attempts in (1, 3):
                 psql(
-                    sql=f"UPDATE ref_flow_txs SET attempts={attempts}, trade_count=0 WHERE enriched_at IS NOT NULL"
+                    sql=f"UPDATE ref_flow_txs SET attempts={attempts}, trade_count=0 WHERE tx_hash='known_tx'"
                 )
                 isolated = export()
                 self.assertEqual(isolated["pending_enrichment_count"], 0)
@@ -164,11 +185,15 @@ class ExportTests(unittest.TestCase):
                 sql="UPDATE ref_flow_txs SET trade_count=1 WHERE enriched_at IS NOT NULL"
             )
             self.assertEqual(own_trade_index(export()), ([1], 0, 10))
-            psql(
-                sql="INSERT INTO ref_flow_trades VALUES "
-                "('unknown', '1970-01-01 00:00:02', 'bot.near', ARRAY[1,NULL])"
-            )
+            with self.assertRaises(subprocess.CalledProcessError):
+                psql(
+                    sql="UPDATE ref_flow_txs SET trade_count=NULL WHERE tx_hash='known_tx'"
+                )
+            with self.assertRaises(subprocess.CalledProcessError):
+                psql(sql="UPDATE ref_flow_trades SET pool_ids=ARRAY[NULL::integer]")
+            malformed = export()
+            malformed["trades"][0]["pools"] = [None]
             with self.assertRaises(ValueError):
-                own_trade_index(export())
+                own_trade_index(malformed)
         finally:
             psql(sql=f"DROP SCHEMA {schema} CASCADE")

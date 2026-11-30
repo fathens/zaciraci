@@ -455,6 +455,7 @@ class AnalysisTests(unittest.TestCase):
         )
         self.assertLess(schedule_time(unavailable), evidence_time(enabled))
         intervals, diagnostics = collection_timeline([unavailable, enabled, disabled])
+        self.assertEqual(diagnostics["events_without_session_id"], 0)
         self.assertEqual(intervals, [(1000, 1060.1)])
         self.assertEqual(diagnostics["disabled_conflicts"], 0)
         self.assertEqual(
