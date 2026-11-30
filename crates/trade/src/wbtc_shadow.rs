@@ -110,6 +110,7 @@ fn normalized_host(url: &reqwest::Url) -> Result<&str> {
 }
 
 async fn read_json<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T> {
+    // without_url preserves the source chain; recheck host/key leakage when changing TLS backends.
     let mut response = request
         .send()
         .await
@@ -328,7 +329,11 @@ fn observation_event(
     scheduled_at_ms: i64,
     requested_at_ms: i64,
 ) -> (&'static str, Value) {
-    let mut details = json!({"session_id":session, "scheduled_at_ms":scheduled_at_ms, "requested_at_ms":requested_at_ms});
+    let mut details = json!({
+        "session_id": session,
+        "scheduled_at_ms": scheduled_at_ms,
+        "requested_at_ms": requested_at_ms,
+    });
     let Ok(raw) = serde_json::to_value(observation) else {
         details["reason"] = json!(Rejection::ObservationLimit);
         return ("market_rejected", details);

@@ -348,13 +348,23 @@ fn recovery_events_match_shared_fixtures() {
 
 #[tokio::test]
 async fn cached_invalid_endpoint_does_not_send_requests() {
+    let mut server = mockito::Server::new_async().await;
+    let probe = server
+        .mock("GET", mockito::Matcher::Any)
+        .expect(0)
+        .create_async()
+        .await;
     let endpoint = validate_endpoint("https://rpc.mainnet.near.org.", &[])
         .map_err(|error| bounded_error(&error));
-    assert!(
-        tick(&reqwest::Client::new(), &endpoint, "http://127.0.0.1:1")
-            .await
-            .is_err()
-    );
+    let error = tick(&reqwest::Client::new(), &endpoint, &server.url())
+        .await
+        .err()
+        .expect("invalid endpoint must fail before a request");
+    probe.assert_async().await;
+    let message = format!("{error:#}");
+    assert!(message.contains("Shared public NEAR RPC"));
+    assert!(!message.contains("rpc.mainnet"));
+    assert!(!message.contains("https://"));
 }
 
 #[tokio::test]
