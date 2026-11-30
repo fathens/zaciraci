@@ -316,7 +316,34 @@ fn collection_events_only_mark_initial_state_and_changes() {
 
 #[test]
 fn testnet_skips_worker_without_runtime_or_network() {
+    // Outside a Tokio runtime, an accidental spawn would panic.
     start_on_network(ConfigResolver, false);
+}
+
+#[test]
+fn recovery_events_match_shared_fixtures() {
+    let enabled: Value = serde_json::from_str(include_str!(
+        "../../../../research/wbtc_shadow/enabled_fixture.json"
+    ))
+    .unwrap();
+    let mut previous = Some(false);
+    assert_eq!(
+        collection_transition(&mut previous, true).unwrap(),
+        enabled["event"]
+    );
+    assert_eq!(collection_details("fixture", 1_060_100), enabled["details"]);
+    let unavailable: Value = serde_json::from_str(include_str!(
+        "../../../../research/wbtc_shadow/unavailable_fixture.json"
+    ))
+    .unwrap();
+    let (event, details) = unavailable_event(
+        "fixture",
+        1_060_000,
+        1_060_100,
+        &anyhow::anyhow!("Market request timed out"),
+    );
+    assert_eq!(event, unavailable["event"]);
+    assert_eq!(details, unavailable["details"]);
 }
 
 #[tokio::test]

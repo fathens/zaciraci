@@ -1,0 +1,10 @@
+{
+  "schema_version": 2,
+  "event": "market_unavailable",
+  "details": {
+    "session_id": "fixture",
+    "scheduled_at_ms": 1060000,
+    "requested_at_ms": 1060100,
+    "error": "Market request timed out"
+  }
+}

@@ -398,6 +398,23 @@ fn collection_details(session: &str, effective_at_ms: i64) -> Value {
     json!({"session_id":session, "effective_at_ms":effective_at_ms})
 }
 
+fn unavailable_event(
+    session: &str,
+    scheduled_at_ms: i64,
+    requested_at_ms: i64,
+    error: &anyhow::Error,
+) -> (&'static str, Value) {
+    (
+        "market_unavailable",
+        json!({
+            "session_id": session,
+            "scheduled_at_ms": scheduled_at_ms,
+            "requested_at_ms": requested_at_ms,
+            "error": bounded_error(error),
+        }),
+    )
+}
+
 fn record_collection_state(
     previous: &mut Option<bool>,
     enabled: bool,
@@ -465,10 +482,11 @@ async fn run(cfg: ConfigResolver) -> Result<Infallible> {
                     observation_event(&observation, &session, scheduled_at_ms, requested_at_ms);
                 emit(event, details);
             }
-            Err(error) => emit(
-                "market_unavailable",
-                json!({"session_id": session, "scheduled_at_ms":scheduled_at_ms, "requested_at_ms":requested_at_ms, "error": bounded_error(&error)}),
-            ),
+            Err(error) => {
+                let (event, details) =
+                    unavailable_event(&session, scheduled_at_ms, requested_at_ms, &error);
+                emit(event, details);
+            }
         }
     }
 }
