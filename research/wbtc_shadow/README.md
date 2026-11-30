@@ -43,6 +43,20 @@ Check the first tick's `collection_enabled` or `collection_disabled` event too.
 Before analysis, inspect every `collection_diagnostics` count. Expected clean
 collection has all counts zero; investigate nonzero counts rather than silently
 treating missing logs as planned downtime.
+Before freezing the analysis definitions, use only this diagnostic projection
+(requires `jq`), never the full JSON. Do not insert `tee` or save unfiltered
+output: `reports` and `orders` contain comparison outcomes.
+
+```bash
+set -o pipefail
+python research/wbtc_shadow/analyze_wbtc_shadow.py /durable/path/wbtc-shadow/*.jsonl \
+  | jq '{collection_diagnostics, own_trade_coverage, valid_observations, excluded_disabled_windows}'
+```
+
+If a verified own-trade export is available, add `--own-trades own-trades.json`
+before the pipe. Without it, own-trade coverage is unknown. The analyzer still
+computes outcomes internally; this projection prevents displaying or archiving
+them during quality inspection, rather than providing an access-control boundary.
 The worker is mainnet-only. Testnet emits `worker_skipped` with `mainnet_only`
 and starts no polling task, even when collection is enabled.
 Schema 2 market and rejected observations are accepted by this analyzer. Schema 1 output
@@ -71,6 +85,10 @@ zero matches. Also remove the research-only `postgresql-client` installation
 these names are not found by that grep.
 
 ## Analysis
+
+Run full-output commands only after the definitions tracked in
+[issue #13](https://github.com/fathens/zaciraci/issues/13) are frozen. Until then,
+use the diagnostic-only projection in the runbook above.
 
 ```sh
 python research/wbtc_shadow/analyze_wbtc_shadow.py /durable/path/wbtc-shadow/*.jsonl --sizes 1,5,10,20 --window-minutes 150 > comparison.json
@@ -122,6 +140,12 @@ This tool requires zero pending, uncertain and isolated counts as well as declar
 coverage; it cannot prove upstream ingestion completeness. Legacy exports missing any count
 cannot establish absence, although known trades still establish presence.
 If coverage is discontinuous, analyze each complete interval separately.
+An unenriched transaction just before `from_ms` can have a later receipt inside
+the requested interval and escape the completeness count, causing false absence
+near the start. Export from several minutes before the earliest required lookback
+boundary, and do not analyze windows needing coverage before that boundary.
+This operational margin reduces the risk but cannot bound arbitrary receipt delays;
+the completeness-range extension remains tracked in issue #13.
 
 Without this input, own-trade status is unknown, not absent. Reports show both
 all windows and a cohort with no observed pool-974 self-trade in fully covered
@@ -131,8 +155,6 @@ Absence requires complete coverage of the lookback too. This prevents a 00:05 tr
 from making the 01:00 near-UTC window appear unexposed. Trades before the lookback can still affect reserves and the rolling
 baseline; this filtering does not construct counterfactual reserves. In particular,
 the bot's 00 UTC executions may contaminate the near-00UTC subset.
-
-Before interpreting results, run the required lookback sensitivity analysis:
 
 **Freeze before outcome inspection:** the following two analysis definitions
 remain open and are tracked in [issue #13](https://github.com/fathens/zaciraci/issues/13):
@@ -147,6 +169,9 @@ Record decisions, rationale and applicable data before inspecting outcomes.
 Until these are frozen, restrict work to collection and data-quality checks, not
 strategy conclusions. Additional diagnostics and receipt-delay checks in issue
 #13 are separate improvements, not definition changes that require freezing.
+
+After freezing these definitions and before interpreting results, run the required
+lookback sensitivity analysis:
 
 ```sh
 for minutes in 120 240 480 1440; do
