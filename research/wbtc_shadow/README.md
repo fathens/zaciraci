@@ -39,6 +39,7 @@ python research/wbtc_shadow/capture_wbtc_logs.py --app zaciraci --directory /dur
 
 Verify minute `market` events and inspect `market_rejected`,
 `market_unavailable` and `worker_failed`.
+Check the first tick's `collection_enabled` or `collection_disabled` event too.
 The worker is mainnet-only. Testnet emits `worker_skipped` with `mainnet_only`
 and starts no polling task, even when collection is enabled.
 Schema 2 market and rejected observations are accepted by this analyzer. Schema 1 output
@@ -97,6 +98,8 @@ prepared, complete ref_flow export via `--own-trades own-trades.json`:
 {
   "sender": "bot.near",
   "pending_enrichment_count": 0,
+  "uncertain_enrichment_count": 0,
+  "isolated_count": 0,
   "covered_from_ms": 1795824000000,
   "covered_until_ms": 1795910400000,
   "trades": [
@@ -109,8 +112,8 @@ Times are UTC epoch milliseconds of the actual trade; pools are all pool IDs
 in its route. Export from ref_flow using sender, timestamp and hops/pools, not
 from order-intent logs. Only assert a covered interval when receipt enrichment
 and ingestion are complete, including confirmation of zero trades.
-This tool requires zero pending enrichment as well as declared coverage; it cannot
-prove upstream ingestion completeness. Legacy exports without the pending count
+This tool requires zero pending, uncertain and isolated counts as well as declared
+coverage; it cannot prove upstream ingestion completeness. Legacy exports missing any count
 cannot establish absence, although known trades still establish presence.
 If coverage is discontinuous, analyze each complete interval separately.
 
@@ -152,7 +155,12 @@ permission-restricted `.pgpass`, not a connection URI in command-line arguments.
 The SQL uses `ref_flow_trades.sender`, UTC `block_time`, and `pool_ids` in a
 read-only repeatable-read snapshot with UTC session time. It counts all
 `ref_flow_txs` in the requested interval with NULL `enriched_at`, including other
-senders, and emits null coverage when any remain. Known trades are still exported.
+senders. `isolated_count` counts `attempts >= 3 AND trade_count = 0` (the current
+`MAX_ENRICH_ATTEMPTS` threshold). Because isolation also sets `enriched_at`,
+`uncertain_enrichment_count` conservatively counts `enriched_at IS NULL OR
+(trade_count = 0 AND attempts > 0)`. Coverage is null unless this count is zero.
+This may exclude successfully enriched zero-trade retries, deliberately preferring
+unknown to false absence. Known trades are still exported.
 NULL pool IDs are retained and rejected by the analyzer, not silently discarded.
 Choose coverage including the lookback and final-window tolerance. Verify
 collector pagination/coverage and enrichment completion independently first:
@@ -207,7 +215,9 @@ controlled archive files: a wrapper is format validation, not authentication.
   `unterminated_disabled_intervals` and missing session IDs. An observed market,
   rejected observation or unavailable attempt closes a contradictory disabled
   interval; a new session's attempt also resets prior disabled inference.
-  These are conservative recovery points, not reconstructed enable times. Inspect
+  Recovery points bound the exclusion; they are not reconstructed enable times.
+  Log loss before the first surviving event may be excluded as disabled, understating
+  censoring. Inspect
   these counts before interpreting censor rates; an open disabled tail is explicit.
 - Missing starts use a strictly earlier valid relative deviation at most 15 minutes
   old as a causal binning proxy. The source and age are reported; otherwise the bin
@@ -282,6 +292,12 @@ The SQL integration test runs in CI against its isolated PostgreSQL service.
 Locally set `WBTC_TEST_DATABASE_URL` to a disposable test database to run it
 (otherwise it is skipped); it creates and drops its own uniquely named schema.
 Never point this test at production. Production export itself remains read-only.
+Use an explicit PostgreSQL URL with user, port and database on localhost,
+127.0.0.1 or ::1, without query parameters. The test strips inherited `PG*`
+settings, pins the loopback address, disables password-file lookup and passes
+passwords only via the child environment, never argv. In CI a missing URL fails.
+Do not use a local proxy to production as the test endpoint; loopback alone cannot
+prove that the server behind a port is disposable.
 
 Rust tests use local HTTP mocks and pure validation fixtures for token orientation,
 prices, timestamps, body limits and typed RPC parsing. Python tests exercise causal

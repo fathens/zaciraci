@@ -11,10 +11,12 @@ from analyze_wbtc_shadow import (
     compare,
     collection_timeline,
     decode,
+    evidence_time,
     normalize,
     own_trade_index,
     prepare,
     quote,
+    schedule_time,
     summarize,
 )
 
@@ -250,6 +252,8 @@ class AnalysisTests(unittest.TestCase):
         document = dict(
             sender="bot.near",
             pending_enrichment_count=0,
+            uncertain_enrichment_count=0,
+            isolated_count=0,
             covered_from_ms=0,
             covered_until_ms=1800 * 60000,
             trades=[dict(sender="bot.near", timestamp_ms=25 * 3600000, pools=[974])],
@@ -304,6 +308,8 @@ class AnalysisTests(unittest.TestCase):
         document = dict(
             sender="bot.near",
             pending_enrichment_count=0,
+            uncertain_enrichment_count=0,
+            isolated_count=0,
             covered_from_ms=0,
             covered_until_ms=1800 * 60000,
             trades=[
@@ -390,7 +396,14 @@ class AnalysisTests(unittest.TestCase):
             document["pending_enrichment_count"] = pending
             self.assertEqual(own_trade_index(document), ([1], None, None))
         document["pending_enrichment_count"] = 0
+        self.assertEqual(own_trade_index(document), ([1], None, None))
+        document.update(uncertain_enrichment_count=0, isolated_count=0)
         self.assertEqual(own_trade_index(document), ([1], 0, 100))
+        for field in ("uncertain_enrichment_count", "isolated_count"):
+            for count in (None, 1):
+                document[field] = count
+                self.assertEqual(own_trade_index(document), ([1], None, None))
+            document[field] = 0
         document["covered_until_ms"] = None
         self.assertEqual(own_trade_index(document), ([1], None, None))
         for pending in (-1, True, "0"):
@@ -421,6 +434,42 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(intervals, [(0, 60)])
         self.assertEqual(diagnostics["sessions_missing_initial_state"], 1)
         self.assertEqual(diagnostics["disabled_session_resets"], 1)
+
+    def test_recovery_fixture_times_have_distinct_priorities(self):
+        def fixture(name):
+            return json.loads(
+                Path(__file__).with_name(name + "_fixture.json").read_text()
+            )
+
+        disabled, enabled, unavailable = (
+            fixture(name) for name in ("collection", "enabled", "unavailable")
+        )
+        self.assertEqual(enabled["event"], "collection_enabled")
+        self.assertEqual(unavailable["event"], "market_unavailable")
+        self.assertEqual(evidence_time(enabled), enabled["details"]["effective_at_ms"])
+        self.assertEqual(
+            evidence_time(unavailable), unavailable["details"]["requested_at_ms"]
+        )
+        self.assertEqual(
+            schedule_time(unavailable), unavailable["details"]["scheduled_at_ms"]
+        )
+        self.assertLess(schedule_time(unavailable), evidence_time(enabled))
+        intervals, diagnostics = collection_timeline([unavailable, enabled, disabled])
+        self.assertEqual(intervals, [(1000, 1060.1)])
+        self.assertEqual(diagnostics["disabled_conflicts"], 0)
+        self.assertEqual(
+            collection_timeline([disabled, unavailable])[1]["disabled_conflicts"], 1
+        )
+        for name in ("observation", "rejected"):
+            observed = fixture(name)
+            details = observed["details"]
+            self.assertEqual(
+                evidence_time(observed), details["observation"]["observed_at_ms"]
+            )
+            self.assertEqual(schedule_time(observed), details["scheduled_at_ms"])
+            details["scheduled_at_ms"] -= 200
+            details["requested_at_ms"] -= 100
+            self.assertGreater(evidence_time(observed), schedule_time(observed))
 
     def test_default_gap_tolerates_one_missed_tick_with_latency_jitter(self):
         events = [event(minute * 60) for minute in range(1801) if minute != 1501]
