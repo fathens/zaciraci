@@ -214,6 +214,38 @@ class AnalysisTests(unittest.TestCase):
         ):
             self.assertIsNone(decode(line))
 
+    def test_readme_quality_projection_keys_exist(self):
+        keys = (
+            "collection_diagnostics",
+            "observation_counts",
+            "diagnostics",
+            "own_trade_coverage",
+            "valid_observations",
+            "excluded_disabled_windows",
+        )
+        projection = "jq '{" + ", ".join(keys) + "}'"
+        self.assertIn(projection, Path(__file__).with_name("README.md").read_text())
+        fixtures = [
+            json.loads(Path(__file__).with_name(name + "_fixture.json").read_text())
+            for name in (
+                "observation",
+                "rejected",
+                "collection",
+                "enabled",
+                "unavailable",
+            )
+        ]
+        for events in ([], fixtures):
+            result = analyze(events)
+            self.assertTrue(set(keys).issubset(result))
+            self.assertTrue({"reports", "orders"}.isdisjoint(keys))
+            self.assertEqual(
+                set(result["diagnostics"]),
+                {"pool_age_seconds", "btc_spread_bps", "near_spread_bps"},
+            )
+        self.assertEqual(result["observation_counts"]["rejected:pool_age"], 1)
+        self.assertIsNotNone(result["diagnostics"]["pool_age_seconds"])
+
     def test_drift_diagnostic_has_correct_sign_for_both_sides(self):
         for buy in (True, False):
             for ratio in (0.99, 1.01):

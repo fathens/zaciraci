@@ -50,7 +50,7 @@ output: `reports` and `orders` contain comparison outcomes.
 ```bash
 set -o pipefail
 python research/wbtc_shadow/analyze_wbtc_shadow.py /durable/path/wbtc-shadow/*.jsonl \
-  | jq '{collection_diagnostics, own_trade_coverage, valid_observations, excluded_disabled_windows}'
+  | jq '{collection_diagnostics, observation_counts, diagnostics, own_trade_coverage, valid_observations, excluded_disabled_windows}'
 ```
 
 If a verified own-trade export is available, add `--own-trades own-trades.json`
