@@ -1,17 +1,4 @@
 use super::*;
-use common::config::MockConfig;
-
-fn evaluate(
-    pool: PoolInfoBared,
-    block: BlockHeader,
-    btc: TimedBook,
-    near: TimedBook,
-    now: i64,
-) -> Result<Observation> {
-    let observation = assemble(pool, block, btc, near, now)?;
-    validate_observation(&observation).map_err(|reason| anyhow::anyhow!("{reason:?}"))?;
-    Ok(observation)
-}
 
 fn pool() -> PoolInfoBared {
     serde_json::from_value(
@@ -44,7 +31,7 @@ fn header(now: i64) -> BlockHeader {
 #[test]
 fn raw_observation_preserves_reserves_and_books_without_derived_prices() {
     let now = 1_000_000;
-    let observation = evaluate(
+    let observation = assemble(
         pool(),
         header(now),
         timed("BTCUSDT", now),
@@ -52,6 +39,7 @@ fn raw_observation_preserves_reserves_and_books_without_derived_prices() {
         now,
     )
     .unwrap();
+    assert_eq!(validate_observation(&observation), Ok(()));
     let raw = serde_json::to_value(observation).unwrap();
     assert_eq!(raw["near_index"], 1);
     assert_eq!(raw["pool"]["amounts"][1], "1000000000000000000000000000");
@@ -60,7 +48,7 @@ fn raw_observation_preserves_reserves_and_books_without_derived_prices() {
     reversed.token_account_ids.reverse();
     reversed.amounts.reverse();
     assert_eq!(
-        evaluate(
+        assemble(
             reversed,
             header(now),
             timed("BTCUSDT", now),
@@ -91,7 +79,7 @@ fn rejects_wrong_pools_timestamps_and_prices() {
         ),
         (
             "fee",
-            |obs| obs.pool.total_fee = 10000,
+            |obs| obs.pool.total_fee = dex::FEE_DIVISOR,
             Rejection::PoolConfiguration,
         ),
         (
@@ -159,7 +147,7 @@ fn rejects_wrong_pools_timestamps_and_prices() {
         ),
     ];
     let now = 1_000_000;
-    for (name, mutate, expected) in cases {
+    for &(name, mutate, expected) in cases {
         let mut observation = assemble(
             pool(),
             header(now),
@@ -169,7 +157,7 @@ fn rejects_wrong_pools_timestamps_and_prices() {
         )
         .unwrap();
         mutate(&mut observation);
-        assert_eq!(validate_observation(&observation), Err(*expected), "{name}");
+        assert_eq!(validate_observation(&observation), Err(expected), "{name}");
     }
     for index in [0, 1] {
         let mut invalid = pool();
@@ -201,6 +189,7 @@ fn dedicated_endpoint_is_required() {
         "https://127.0.0.1",
         "https://[::1]",
         "https://2130706433",
+        "https://./",
     ] {
         assert!(validate_endpoint(endpoint, &[]).is_err());
     }
@@ -298,7 +287,17 @@ fn validation_accepts_boundaries_and_matches_shared_fixture() {
 
 #[test]
 fn collection_events_only_mark_initial_state_and_changes() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../research/wbtc_shadow/collection_fixture.json"
+    ))
+    .unwrap();
+    assert_eq!(collection_details("fixture", 1_000_000), fixture["details"]);
     let mut previous = None;
+    assert_eq!(
+        collection_transition(&mut previous, false).unwrap(),
+        fixture["event"]
+    );
+    previous = None;
     assert_eq!(
         collection_transition(&mut previous, false),
         Some("collection_disabled")
@@ -315,32 +314,19 @@ fn collection_events_only_mark_initial_state_and_changes() {
     );
 }
 
-#[tokio::test]
-async fn disabled_tick_needs_no_endpoint_or_network() {
-    let mut cfg = MockConfig::default();
-    cfg.wbtc_shadow_enabled = Some(false);
-    assert!(!cfg.wbtc_shadow_enabled());
-    assert!(
-        tick(&reqwest::Client::new(), &cfg, "", &[])
-            .await
-            .unwrap()
-            .is_none()
-    );
+#[test]
+fn testnet_skips_worker_without_runtime_or_network() {
+    start_on_network(ConfigResolver, false);
 }
 
 #[tokio::test]
-async fn enabled_tick_rejects_invalid_startup_url_without_global_config() {
-    let mut cfg = MockConfig::default();
-    cfg.wbtc_shadow_enabled = Some(true);
+async fn cached_invalid_endpoint_does_not_send_requests() {
+    let endpoint = validate_endpoint("https://rpc.mainnet.near.org.", &[])
+        .map_err(|error| bounded_error(&error));
     assert!(
-        tick(
-            &reqwest::Client::new(),
-            &cfg,
-            "https://rpc.mainnet.near.org.",
-            &[]
-        )
-        .await
-        .is_err()
+        tick(&reqwest::Client::new(), &endpoint, "http://127.0.0.1:1")
+            .await
+            .is_err()
     );
 }
 
@@ -360,9 +346,9 @@ async fn http_market_roundtrip_uses_same_block_and_current_book() {
             .create_async()
             .await;
     }
-    let observation = market(
+    let observation = tick(
         &reqwest::Client::new(),
-        &server.url().parse().unwrap(),
+        &Ok(server.url().parse().unwrap()),
         &server.url(),
     )
     .await
@@ -371,6 +357,72 @@ async fn http_market_roundtrip_uses_same_block_and_current_book() {
     assert_eq!(observation.block_hash, "block");
     query.assert_async().await;
     block.assert_async().await;
+}
+
+#[test]
+fn event_field_and_total_limits_cover_boundaries() {
+    assert!(within_field_limits(&json!("x".repeat(64))));
+    assert!(!within_field_limits(&json!("x".repeat(65))));
+    assert!(within_field_limits(&json!(vec![0; 8])));
+    assert!(!within_field_limits(&json!(vec![0; 9])));
+    let object: serde_json::Map<String, Value> =
+        (0..33).map(|index| (index.to_string(), json!(0))).collect();
+    assert!(!within_field_limits(&Value::Object(object)));
+    let large = json!(vec![vec!["x".repeat(64); 8]; 8]);
+    let larger = json!([large.clone(), large]);
+    assert!(within_field_limits(&larger));
+    assert!(!within_event_limits(&larger));
+    let now = 1_000_000;
+    let mut observation = assemble(
+        pool(),
+        header(now),
+        timed(BTC_SYMBOL, now),
+        timed(NEAR_SYMBOL, now),
+        now,
+    )
+    .unwrap();
+    observation
+        .pool
+        .amounts
+        .iter_mut()
+        .for_each(|amount| amount.0 = u128::MAX);
+    observation.block_hash = "x".repeat(44);
+    observation.near.book.ask = observation.near.book.bid.clone();
+    assert_eq!(validate_observation(&observation), Ok(()));
+    assert!(within_event_limits(
+        &serde_json::to_value(&observation).unwrap()
+    ));
+    observation.near.book.symbol = "OTHER".into();
+    assert_eq!(
+        validate_observation(&observation),
+        Err(Rejection::BookSymbol)
+    );
+    observation.near.book.symbol = NEAR_SYMBOL.into();
+    observation.near.book.ask = "NaN".into();
+    assert_eq!(
+        validate_observation(&observation),
+        Err(Rejection::BookPrice)
+    );
+    observation.near.book.ask = "11".into();
+    observation.near.requested_at_ms -= 5000;
+    assert_eq!(validate_observation(&observation), Err(Rejection::BookAge));
+}
+
+#[tokio::test]
+async fn chunked_response_limit_is_enforced() {
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("GET", "/chunked")
+        .with_chunked_body(|writer| {
+            writer.write_all(&vec![b'x'; BODY_LIMIT])?;
+            writer.write_all(b"x")
+        })
+        .create_async()
+        .await;
+    let error = read_json::<Value>(reqwest::Client::new().get(format!("{}/chunked", server.url())))
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("HTTP body too large"));
 }
 
 #[tokio::test]
