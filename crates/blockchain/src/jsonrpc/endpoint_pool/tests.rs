@@ -15,6 +15,7 @@ fn test_startup() -> StartupConfig {
         instance_id: "*".to_string(),
         google_client_id: String::new(),
         nearblocks_api_key: common::config::SecretString::new(String::new()),
+        wbtc_shadow_rpc_url: common::config::SecretString::new(String::new()),
     }
 }
 

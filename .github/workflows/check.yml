@@ -63,7 +63,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfontconfig1-dev pkg-config protobuf-compiler
+          sudo apt-get install -y libfontconfig1-dev pkg-config protobuf-compiler postgresql-client
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           components: llvm-tools-preview
@@ -85,6 +85,10 @@ jobs:
             echo "::error::schema.rs is out of sync with migrations. Run 'diesel migration run' and commit the updated schema.rs."
             exit 1
           fi
+      - name: Test WBTC research analysis
+        env:
+          WBTC_TEST_DATABASE_URL: ${{ env.DATABASE_URL }}
+        run: python3 -m unittest discover -s research/wbtc_shadow -p 'test_*.py'
       - name: Run tests with coverage
         run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
       - name: Upload coverage to Codecov

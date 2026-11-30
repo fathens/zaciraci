@@ -4494,6 +4494,7 @@ version = "1.5.2"
 dependencies = [
  "anyhow",
  "assertables",
+ "base64 0.22.1",
  "bigdecimal",
  "blockchain",
  "chrono",
@@ -4510,6 +4511,7 @@ dependencies = [
  "num-traits",
  "persistence",
  "proptest",
+ "reqwest",
  "serde",
  "serde_json",
  "serial_test",
