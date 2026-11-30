@@ -39,6 +39,8 @@ python research/wbtc_shadow/capture_wbtc_logs.py --app zaciraci --directory /dur
 
 Verify minute `market` events and inspect `market_rejected`,
 `market_unavailable` and `worker_failed`.
+The worker is mainnet-only. Testnet emits `worker_skipped` with `mainnet_only`
+and starts no polling task, even when collection is enabled.
 Schema 2 market and rejected observations are accepted by this analyzer. Schema 1 output
 from the previous design is intentionally not mixed into the new experiment.
 
@@ -55,10 +57,11 @@ by **2027-01-31**; the date is an operational deadline, not an automatic deletio
 Disable collection, preserve the eight-week archive, and remove the worker call
 and module from trade/lib.rs, the collector and tests, the enable key and its
 key-count test update, the startup secret and fixture fields, and this research
-directory, including both fixtures and the SQL helper. The obsolete
+directory, including fixtures and the SQL helper. The obsolete
 `crates/trade/WBTC_SHADOW.md` stub has already been removed; do not recreate it.
 Remove the Python CI step and unused trade reqwest/base64 dependencies
 only after checking other callers. Remove the deployed secret separately.
+Check remaining references with `git grep -ni wbtc_shadow` before retiring.
 
 ## Analysis
 
@@ -93,6 +96,7 @@ prepared, complete ref_flow export via `--own-trades own-trades.json`:
 ```json
 {
   "sender": "bot.near",
+  "pending_enrichment_count": 0,
   "covered_from_ms": 1795824000000,
   "covered_until_ms": 1795910400000,
   "trades": [
@@ -105,7 +109,9 @@ Times are UTC epoch milliseconds of the actual trade; pools are all pool IDs
 in its route. Export from ref_flow using sender, timestamp and hops/pools, not
 from order-intent logs. Only assert a covered interval when receipt enrichment
 and ingestion are complete, including confirmation of zero trades.
-This tool trusts the declared coverage; it cannot prove upstream completeness.
+This tool requires zero pending enrichment as well as declared coverage; it cannot
+prove upstream ingestion completeness. Legacy exports without the pending count
+cannot establish absence, although known trades still establish presence.
 If coverage is discontinuous, analyze each complete interval separately.
 
 Without this input, own-trade status is unknown, not absent. Reports show both
@@ -117,19 +123,41 @@ from making the 01:00 near-UTC window appear unexposed. Trades before the lookba
 baseline; this filtering does not construct counterfactual reserves. In particular,
 the bot's 00 UTC executions may contaminate the near-00UTC subset.
 
+Before interpreting results, run the required lookback sensitivity analysis:
+
+```sh
+for minutes in 120 240 480 1440; do
+  python research/wbtc_shadow/analyze_wbtc_shadow.py /durable/path/wbtc-shadow/*.jsonl \
+    --own-trades own-trades.json --own-lookback-minutes "$minutes" > "comparison-$minutes.json"
+done
+```
+
+Export coverage must include at least the longest lookback before the experiment.
+Compare eligible counts, point estimates and confidence intervals at every setting,
+including 1440 minutes; do not choose the best-performing cutoff. The default 120
+minutes is not an empirically established washout period: constant-product reserve
+impact does not decay merely with elapsed time. Even 1440 minutes cannot establish
+uncontaminated reserves or a counterfactual baseline.
+
 Reference extraction (read-only PostgreSQL credentials, verified UTC coverage):
 
 ```sh
-psql "$READONLY_DATABASE_URL" -X -qAt -v ON_ERROR_STOP=1 \
+PGSERVICE=zaciraci_readonly psql -X -qAt -v ON_ERROR_STOP=1 \
   -v sender=bot.near -v from_ms=1795824000000 -v until_ms=1795910400000 \
   -f research/wbtc_shadow/export_own_trades.sql > own-trades.json
 ```
 
-The SQL uses `ref_flow_trades.sender`, UTC `block_time`, and `pool_ids`.
+Configure the read-only service in `.pg_service.conf` and credentials in a
+permission-restricted `.pgpass`, not a connection URI in command-line arguments.
+The SQL uses `ref_flow_trades.sender`, UTC `block_time`, and `pool_ids` in a
+read-only repeatable-read snapshot with UTC session time. It counts all
+`ref_flow_txs` in the requested interval with NULL `enriched_at`, including other
+senders, and emits null coverage when any remain. Known trades are still exported.
+NULL pool IDs are retained and rejected by the analyzer, not silently discarded.
 Choose coverage including the lookback and final-window tolerance. Verify
 collector pagination/coverage and enrichment completion independently first:
-zero SQL rows alone does not prove no trades occurred. This query does not assert
-completeness or modify the DB.
+zero pending rows alone does not prove no trades occurred: transactions missing
+from the DB cannot be counted. This query does not modify the DB.
 
 Capture accepts only `shadow_market_event` wrappers; the analyzer also accepts
 unwrapped archived events. Trust only this app's authenticated Fly logs and
@@ -174,6 +202,13 @@ controlled archive files: a wrapper is format validation, not authentication.
   disabled intervals are excluded from censor rates and counted separately.
   Missing transition events cannot be reconstructed from silence. State is sampled
   before and after collection, not at the exact instant the config was written.
+  `collection_diagnostics` reports `disabled_conflicts`,
+  `sessions_missing_initial_state`, `disabled_session_resets`,
+  `unterminated_disabled_intervals` and missing session IDs. An observed market,
+  rejected observation or unavailable attempt closes a contradictory disabled
+  interval; a new session's attempt also resets prior disabled inference.
+  These are conservative recovery points, not reconstructed enable times. Inspect
+  these counts before interpreting censor rates; an open disabled tail is explicit.
 - Missing starts use a strictly earlier valid relative deviation at most 15 minutes
   old as a causal binning proxy. The source and age are reported; otherwise the bin
   is unknown. This proxy does not recover the contemporaneous missing deviation.
@@ -242,6 +277,11 @@ cargo test -p trade --lib wbtc_shadow::tests --offline
 USE_MAINNET=false cargo test -p trade --lib wbtc_shadow::tests --offline
 python -m unittest discover -s research/wbtc_shadow -p 'test_*.py'
 ```
+
+The SQL integration test runs in CI against its isolated PostgreSQL service.
+Locally set `WBTC_TEST_DATABASE_URL` to a disposable test database to run it
+(otherwise it is skipped); it creates and drops its own uniquely named schema.
+Never point this test at production. Production export itself remains read-only.
 
 Rust tests use local HTTP mocks and pure validation fixtures for token orientation,
 prices, timestamps, body limits and typed RPC parsing. Python tests exercise causal

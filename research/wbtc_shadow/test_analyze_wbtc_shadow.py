@@ -9,8 +9,10 @@ from analyze_wbtc_shadow import (
     WBTC,
     analyze,
     compare,
+    collection_timeline,
     decode,
     normalize,
+    own_trade_index,
     prepare,
     quote,
     summarize,
@@ -247,6 +249,7 @@ class AnalysisTests(unittest.TestCase):
         )
         document = dict(
             sender="bot.near",
+            pending_enrichment_count=0,
             covered_from_ms=0,
             covered_until_ms=1800 * 60000,
             trades=[dict(sender="bot.near", timestamp_ms=25 * 3600000, pools=[974])],
@@ -300,6 +303,7 @@ class AnalysisTests(unittest.TestCase):
         events = [event(minute * 60) for minute in range(1801)]
         document = dict(
             sender="bot.near",
+            pending_enrichment_count=0,
             covered_from_ms=0,
             covered_until_ms=1800 * 60000,
             trades=[
@@ -353,13 +357,18 @@ class AnalysisTests(unittest.TestCase):
         self.assertTrue(all(row["relative_bin"] == "unknown" for row in selected))
 
     def test_disabled_intervals_are_not_censored_or_bridged(self):
-        events = [event(minute * 60) for minute in range(2101)]
+        events = [
+            event(minute * 60) for minute in range(2101) if not 1500 <= minute < 1680
+        ]
         for name, minute in (
             ("collection_disabled", 1500),
             ("collection_enabled", 1680),
         ):
             events.append(
-                dict(event=name, details=dict(effective_at_ms=minute * 60000))
+                dict(
+                    event=name,
+                    details=dict(session_id="one", effective_at_ms=minute * 60000),
+                )
             )
         result = analyze(events, sizes=(Decimal(1),))
         self.assertGreater(result["excluded_disabled_windows"], 0)
@@ -367,6 +376,51 @@ class AnalysisTests(unittest.TestCase):
             any(23 * 3600 <= row["time"] < 28 * 3600 for row in result["orders"])
         )
         self.assertTrue(any(row["time"] == 28 * 3600 for row in result["orders"]))
+
+    def test_incomplete_enrichment_cannot_declare_absence(self):
+        document = dict(
+            sender="bot.near",
+            requested_from_ms=0,
+            requested_until_ms=100000,
+            covered_from_ms=0,
+            covered_until_ms=100000,
+            trades=[dict(sender="bot.near", timestamp_ms=1000, pools=[974])],
+        )
+        for pending in (None, 1):
+            document["pending_enrichment_count"] = pending
+            self.assertEqual(own_trade_index(document), ([1], None, None))
+        document["pending_enrichment_count"] = 0
+        self.assertEqual(own_trade_index(document), ([1], 0, 100))
+        document["covered_until_ms"] = None
+        self.assertEqual(own_trade_index(document), ([1], None, None))
+        for pending in (-1, True, "0"):
+            document["pending_enrichment_count"] = pending
+            with self.assertRaises(ValueError):
+                own_trade_index(document)
+
+    def test_missing_collection_transitions_are_visible_and_recovered(self):
+        fixture = json.loads(
+            Path(__file__).with_name("collection_fixture.json").read_text()
+        )
+        self.assertEqual(collection_timeline([fixture])[0], [(1000, math.inf)])
+        disabled = dict(
+            event="collection_disabled",
+            details=dict(session_id="one", effective_at_ms=0),
+        )
+        intervals, diagnostics = collection_timeline([disabled])
+        self.assertEqual(intervals, [(0, math.inf)])
+        self.assertEqual(diagnostics["unterminated_disabled_intervals"], 1)
+        for name in ("market", "market_rejected", "market_unavailable"):
+            observed = event(60)
+            observed["event"] = name
+            intervals, diagnostics = collection_timeline([observed, disabled, observed])
+            self.assertEqual(intervals, [(0, 60)])
+            self.assertEqual(diagnostics["disabled_conflicts"], 1)
+        observed["details"]["session_id"] = "two"
+        intervals, diagnostics = collection_timeline([disabled, observed])
+        self.assertEqual(intervals, [(0, 60)])
+        self.assertEqual(diagnostics["sessions_missing_initial_state"], 1)
+        self.assertEqual(diagnostics["disabled_session_resets"], 1)
 
     def test_default_gap_tolerates_one_missed_tick_with_latency_jitter(self):
         events = [event(minute * 60) for minute in range(1801) if minute != 1501]

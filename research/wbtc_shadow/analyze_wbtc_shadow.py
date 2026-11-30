@@ -313,7 +313,11 @@ def own_trade_index(document):
     if document is None:
         return [], None, None
     sender = document["sender"]
-    start, end = document["covered_from_ms"] / 1000, document["covered_until_ms"] / 1000
+    start = document.get("requested_from_ms", document.get("covered_from_ms")) / 1000
+    end = document.get("requested_until_ms", document.get("covered_until_ms")) / 1000
+    pending = document.get("pending_enrichment_count")
+    if pending is not None and (type(pending) is not int or pending < 0):
+        raise ValueError("Invalid pending enrichment count")
     if (
         not isinstance(sender, str)
         or not sender
@@ -333,29 +337,94 @@ def own_trade_index(document):
             raise ValueError("Own-trade pools must be integer IDs")
         if trade["sender"] == sender and 974 in trade["pools"]:
             timestamps.append(timestamp)
-    return sorted(timestamps), start, end
+    covered_start, covered_end = (
+        document.get("covered_from_ms"),
+        document.get("covered_until_ms"),
+    )
+    if pending != 0 or covered_start is None or covered_end is None:
+        return sorted(timestamps), None, None
+    covered_start, covered_end = covered_start / 1000, covered_end / 1000
+    if not start <= covered_start <= covered_end <= end:
+        raise ValueError("Coverage outside requested export interval")
+    return sorted(timestamps), covered_start, covered_end
 
 
-def disabled_intervals(events):
-    changes = []
+def collection_timeline(events):
+    evidence = []
+    diagnostics = dict(
+        disabled_conflicts=0,
+        sessions_missing_initial_state=0,
+        unterminated_disabled_intervals=0,
+        disabled_session_resets=0,
+        events_without_session_id=0,
+    )
     for event in events:
-        if event["event"] not in ("collection_enabled", "collection_disabled"):
+        name = event["event"]
+        state_event = name in ("collection_enabled", "collection_disabled")
+        if not state_event and name not in (
+            "market",
+            "market_rejected",
+            "market_unavailable",
+        ):
             continue
-        timestamp = event["details"].get("effective_at_ms")
+        details = event["details"]
+        if state_event:
+            timestamp = details.get("effective_at_ms")
+        else:
+            observation = details.get("observation")
+            timestamp = (
+                observation.get("observed_at_ms")
+                if isinstance(observation, dict)
+                else None
+            )
+            if timestamp is None:
+                timestamp = details.get(
+                    "requested_at_ms", details.get("scheduled_at_ms")
+                )
         if not isinstance(timestamp, (int, float)) or not math.isfinite(timestamp):
-            raise ValueError("Invalid collection transition timestamp")
-        changes.append((timestamp / 1000, event["event"] == "collection_enabled"))
+            if state_event:
+                raise ValueError("Invalid collection transition timestamp")
+            continue
+        session = details.get("session_id")
+        if not isinstance(session, str) or not session:
+            session = ""
+            diagnostics["events_without_session_id"] += 1
+        evidence.append((timestamp / 1000, 0 if state_event else 1, session, name))
     intervals = []
     disabled_since = None
-    for timestamp, enabled in sorted(set(changes)):
-        if enabled and disabled_since is not None:
+    seen_sessions = set()
+    current_session = None
+    for timestamp, _, session, name in sorted(set(evidence)):
+        state_event = name in ("collection_enabled", "collection_disabled")
+        if session not in seen_sessions:
+            seen_sessions.add(session)
+            if not state_event:
+                diagnostics["sessions_missing_initial_state"] += 1
+        if (
+            session != current_session
+            and not state_event
+            and disabled_since is not None
+        ):
             intervals.append((disabled_since, timestamp))
             disabled_since = None
-        elif not enabled and disabled_since is None:
+            diagnostics["disabled_session_resets"] += 1
+        current_session = session
+        if name == "collection_enabled" and disabled_since is not None:
+            intervals.append((disabled_since, timestamp))
+            disabled_since = None
+        elif name == "collection_disabled" and disabled_since is None:
             disabled_since = timestamp
+        elif (
+            name in ("market", "market_rejected", "market_unavailable")
+            and disabled_since is not None
+        ):
+            intervals.append((disabled_since, timestamp))
+            disabled_since = None
+            diagnostics["disabled_conflicts"] += 1
     if disabled_since is not None:
         intervals.append((disabled_since, math.inf))
-    return intervals
+        diagnostics["unterminated_disabled_intervals"] += 1
+    return intervals, diagnostics
 
 
 def analyze(
@@ -381,7 +450,7 @@ def analyze(
     events = list(events)
     samples, counts = prepare(events, max_pool_age)
     own_times, covered_from, covered_until = own_trade_index(own_trades)
-    disabled = disabled_intervals(events)
+    disabled, collection_diagnostics = collection_timeline(events)
     disabled_windows = 0
     schedule_times = []
     for item in events:
@@ -553,6 +622,13 @@ def analyze(
         max_pool_age_seconds=max_pool_age,
         max_gap_seconds=max_gap,
         own_lookback_minutes=own_lookback_minutes,
+        own_trade_coverage=dict(
+            pending_enrichment_count=own_trades.get("pending_enrichment_count")
+            if own_trades
+            else None,
+            absence_eligible=covered_from is not None,
+        ),
+        collection_diagnostics=collection_diagnostics,
         excluded_disabled_windows=disabled_windows,
         diagnostics={
             field: dict(

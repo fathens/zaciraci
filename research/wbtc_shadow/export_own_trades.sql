@@ -1,13 +1,23 @@
-BEGIN READ ONLY;
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL TIME ZONE 'UTC';
 WITH bounds AS (
     SELECT :'sender'::text AS sender,
            :'from_ms'::bigint AS from_ms,
            :'until_ms'::bigint AS until_ms
+), enrichment AS (
+    SELECT count(*) AS pending_enrichment_count
+    FROM ref_flow_txs AS transactions, bounds
+    WHERE transactions.enriched_at IS NULL
+      AND transactions.block_time >= to_timestamp(bounds.from_ms / 1000.0) AT TIME ZONE 'UTC'
+      AND transactions.block_time <= to_timestamp(bounds.until_ms / 1000.0) AT TIME ZONE 'UTC'
 )
 SELECT jsonb_build_object(
     'sender', bounds.sender,
-    'covered_from_ms', bounds.from_ms,
-    'covered_until_ms', bounds.until_ms,
+    'requested_from_ms', bounds.from_ms,
+    'requested_until_ms', bounds.until_ms,
+    'pending_enrichment_count', enrichment.pending_enrichment_count,
+    'covered_from_ms', CASE WHEN enrichment.pending_enrichment_count = 0 THEN bounds.from_ms END,
+    'covered_until_ms', CASE WHEN enrichment.pending_enrichment_count = 0 THEN bounds.until_ms END,
     'trades', COALESCE((
         SELECT jsonb_agg(
             jsonb_build_object(
@@ -18,10 +28,11 @@ SELECT jsonb_build_object(
         )
         FROM ref_flow_trades AS trades
         WHERE trades.sender = bounds.sender
-          AND 974 = ANY(trades.pool_ids)
+          AND (974 = ANY(trades.pool_ids) OR trades.pool_ids IS NULL
+               OR array_position(trades.pool_ids, NULL) IS NOT NULL)
           AND trades.block_time >= to_timestamp(bounds.from_ms / 1000.0) AT TIME ZONE 'UTC'
           AND trades.block_time <= to_timestamp(bounds.until_ms / 1000.0) AT TIME ZONE 'UTC'
     ), '[]'::jsonb)
 )
-FROM bounds;
+FROM bounds, enrichment;
 ROLLBACK;
