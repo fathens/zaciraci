@@ -171,6 +171,17 @@ class ExportTests(unittest.TestCase):
             complete = export()
             self.assertEqual(complete["pending_enrichment_count"], 0)
             self.assertEqual(own_trade_index(complete), ([1], 0, 10))
+            self.assertEqual(complete["completeness_from_ms"], -600000)
+            self.assertEqual(complete["receipt_margin_ms"], 600000)
+            psql(sql="INSERT INTO ref_flow_txs (tx_hash, block_time) "
+                     "VALUES ('delayed', '1969-12-31 23:59:59'), "
+                     "('before_guard', '1969-12-31 23:49:59')")
+            delayed = export()
+            self.assertEqual(delayed["pending_enrichment_count"], 1)
+            self.assertIsNone(delayed["covered_from_ms"])
+            self.assertEqual(own_trade_index(delayed), ([1], None, None))
+            psql(sql="DELETE FROM ref_flow_txs WHERE tx_hash IN ('delayed', 'before_guard')")
+            self.assertEqual(own_trade_index(export()), ([1], 0, 10))
             for attempts in (1, 3):
                 psql(
                     sql=f"UPDATE ref_flow_txs SET attempts={attempts}, trade_count=0 WHERE tx_hash='known_tx'"
@@ -195,5 +206,102 @@ class ExportTests(unittest.TestCase):
             malformed["trades"][0]["pools"] = [None]
             with self.assertRaises(ValueError):
                 own_trade_index(malformed)
+        finally:
+            psql(sql=f"DROP SCHEMA {schema} CASCADE")
+
+
+class ReconcileTests(unittest.TestCase):
+    def test_recorded_transactions_are_matched_to_ref_flow(self):
+        schema = "wbtc_test_" + uuid.uuid4().hex
+        url = os.environ.get("WBTC_TEST_DATABASE_URL")
+        if not url:
+            if os.environ.get("CI") == "true":
+                self.fail("CI requires WBTC_TEST_DATABASE_URL")
+            self.skipTest("requires isolated test PostgreSQL")
+        conninfo, env = isolated_conninfo(url)
+
+        def psql(*args, sql=None):
+            return subprocess.run(
+                ["psql", "-X", "-qAt", "-w", "-d", conninfo, "-v", "ON_ERROR_STOP=1", *args],
+                input=sql, text=True, capture_output=True, check=True, env=env,
+            ).stdout
+
+        def reconcile(until_ms=10000):
+            return json.loads(
+                psql(
+                    "-v", "from_ms=0", "-v", f"until_ms={until_ms}",
+                    "-f", str(Path(__file__).with_name("reconcile_own_trades.sql")),
+                )
+            )
+
+        def record(name, second=1):
+            return (
+                "INSERT INTO trade_transactions (tx_id, trade_batch_id, from_token, "
+                "from_amount, to_token, to_amount, timestamp, evaluation_period_id) "
+                f"VALUES ('{name}', 'batch', 'near', 1, 'btc', 1, "
+                f"'1970-01-01 00:00:{second:02d}', 'period');"
+            )
+
+        def trade(tx_hash, sender):
+            return (
+                "INSERT INTO ref_flow_trades (receipt_id, tx_hash, block_height, block_time, "
+                "sender, route, pool_ids, hop_tokens_in, hop_tokens_out, hop_amounts_in, "
+                "hop_amounts_out, token_in, amount_in, token_out, amount_out) "
+                f"VALUES ('r_{tx_hash}', '{tx_hash}', 1, '1970-01-01 00:00:01', '{sender}', "
+                "'swap', ARRAY[974], ARRAY['near'], ARRAY['btc'], ARRAY[1], ARRAY[1], "
+                "'near', 1, 'btc', 1);"
+            )
+
+        good, late, bare, alien, absent = (letter * 44 for letter in "ABCDE")
+        psql(sql=f"CREATE SCHEMA {schema}")
+        env["PGOPTIONS"] = f"-c search_path={schema} -c timezone=Asia/Tokyo"
+        try:
+            psql(
+                sql="CREATE TABLE ref_flow_txs (LIKE public.ref_flow_txs INCLUDING CONSTRAINTS INCLUDING DEFAULTS);"
+                "CREATE TABLE ref_flow_trades (LIKE public.ref_flow_trades INCLUDING CONSTRAINTS INCLUDING DEFAULTS);"
+                "CREATE TABLE trade_transactions (LIKE public.trade_transactions INCLUDING CONSTRAINTS INCLUDING DEFAULTS);"
+            )
+            empty = reconcile()
+            self.assertEqual(empty["recorded_count"], 0)
+            self.assertEqual(empty["accounts"], [])
+            self.assertTrue(empty["reconciled"])
+            psql(
+                sql=record(f"Tx(account=bot.near, hash={good})")
+                + "INSERT INTO ref_flow_txs (tx_hash, block_time, enriched_at, trade_count) "
+                f"VALUES ('{good}', '1970-01-01 00:00:01', '1970-01-02', 1);"
+                + trade(good, "bot.near")
+                + record(f"Tx(account=bot.near, hash={good})x", second=20)
+            )
+            matched = reconcile()
+            self.assertEqual(matched["recorded_count"], 1)
+            self.assertEqual(matched["accounts"], ["bot.near"])
+            self.assertEqual(matched["unreconciled_count"], 0)
+            self.assertTrue(matched["reconciled"])
+            psql(
+                sql=record(f"Tx(account=bot.near, hash={late})", 2)
+                + record(f"Tx(account=bot.near, hash={bare})", 3)
+                + record(f"Tx(account=bot.near, hash={alien})", 4)
+                + record(f"Tx(account=bot.near, hash={absent})", 5)
+                + record("not a transaction id", 6)
+                + "INSERT INTO ref_flow_txs (tx_hash, block_time) "
+                f"VALUES ('{late}', '1970-01-01 00:00:02');"
+                "INSERT INTO ref_flow_txs (tx_hash, block_time, enriched_at, trade_count) VALUES "
+                f"('{bare}', '1970-01-01 00:00:03', '1970-01-02', 0), "
+                f"('{alien}', '1970-01-01 00:00:04', '1970-01-02', 1);"
+                + trade(alien, "other.near")
+            )
+            broken = reconcile()
+            self.assertEqual(broken["recorded_count"], 6)
+            self.assertEqual(broken["not_enriched_count"], 1)
+            self.assertEqual(broken["without_trade_rows_count"], 1)
+            self.assertEqual(broken["sender_mismatch_count"], 1)
+            self.assertEqual(broken["missing_from_ref_flow_txs_count"], 1)
+            self.assertEqual(broken["unparsed_tx_id_count"], 1)
+            self.assertEqual(broken["unreconciled_count"], 5)
+            self.assertEqual(
+                broken["unreconciled_tx_hashes"], sorted([late, bare, alien, absent])
+            )
+            self.assertFalse(broken["reconciled"])
+            self.assertEqual(reconcile(until_ms=1500)["unreconciled_count"], 0)
         finally:
             psql(sql=f"DROP SCHEMA {schema} CASCADE")

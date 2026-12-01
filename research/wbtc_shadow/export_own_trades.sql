@@ -3,7 +3,8 @@ SET LOCAL TIME ZONE 'UTC';
 WITH bounds AS (
     SELECT :'sender'::text AS sender,
            :'from_ms'::bigint AS from_ms,
-           :'until_ms'::bigint AS until_ms
+           :'until_ms'::bigint AS until_ms,
+           :'from_ms'::bigint - 600000 AS completeness_from_ms
 ), enrichment AS (
     SELECT count(*) FILTER (WHERE transactions.enriched_at IS NULL) AS pending_enrichment_count,
            -- Keep aligned with ref_flow::collector::MAX_ENRICH_ATTEMPTS (3).
@@ -11,13 +12,15 @@ WITH bounds AS (
            count(*) FILTER (WHERE enriched_at IS NULL OR (trade_count = 0 AND attempts > 0))
                AS uncertain_enrichment_count
     FROM ref_flow_txs AS transactions, bounds
-    WHERE transactions.block_time >= to_timestamp(bounds.from_ms / 1000.0) AT TIME ZONE 'UTC'
+    WHERE transactions.block_time >= to_timestamp(bounds.completeness_from_ms / 1000.0) AT TIME ZONE 'UTC'
       AND transactions.block_time <= to_timestamp(bounds.until_ms / 1000.0) AT TIME ZONE 'UTC'
 )
 SELECT jsonb_build_object(
     'sender', bounds.sender,
     'requested_from_ms', bounds.from_ms,
     'requested_until_ms', bounds.until_ms,
+    'completeness_from_ms', bounds.completeness_from_ms,
+    'receipt_margin_ms', 600000,
     'pending_enrichment_count', enrichment.pending_enrichment_count,
     'isolated_count', enrichment.isolated_count,
     'uncertain_enrichment_count', enrichment.uncertain_enrichment_count,
