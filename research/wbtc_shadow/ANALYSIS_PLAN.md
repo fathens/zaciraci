@@ -260,6 +260,15 @@ Known limit: the `requested_at_ms` contract is verified on archived data by
 `enable_alignment`, not by a collector-level test of the polling loop. It can
 only judge enables that reached the archive.
 
+Known limit: a capture process that dies without writing its
+`archive_disconnected` marker leaves no decode-error count. Such a loss is
+visible only as a gap in observations or through the reconcile against Fly's log
+store, which is why that reconcile is part of the archive attestation.
+
+Known limit: the reconciliation's token check passes when at least one ingested
+trade has the recorded input and output tokens. If one transaction split the same
+swap over several receipts and one was lost, it would not be detected.
+
 The attestation flags are recorded in the comparison output as
 `operator_attested` or `not_attested`; they are an operator's statement, not a
 check performed by the tool.
