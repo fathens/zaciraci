@@ -187,6 +187,15 @@ def compare_reports(reports, archive_verified=False, own_trades_verified=False):
         reasons.append("collection_diagnostics_require_review")
     if base["enable_alignment"]["unexplained"]:
         reasons.append("enable_alignment_requires_review")
+    # Entries the capture could not decode never reached the archive. They are
+    # cleared only by the archive attestation, which covers reviewing them.
+    capture_losses = sum(
+        item["counts"].get("capture_decode_errors", 0)
+        + item["counts"].get("capture_decode_errors_unknown", 0)
+        for item in base["input_diagnostics"]
+    )
+    if capture_losses and not archive_verified:
+        reasons.append("capture_decode_errors_unreviewed")
     # The CLI refuses dropped records outright; this keeps library callers safe too.
     if any(item["counts"].get("dropped_records", 0) for item in base["input_diagnostics"]):
         reasons.append("archive_records_dropped")
@@ -260,6 +269,7 @@ def compare_reports(reports, archive_verified=False, own_trades_verified=False):
             upstream_own_trade_completeness="operator_attested"
             if own_trades_verified else "not_attested",
         ),
+        capture_decode_errors=capture_losses,
         withholding_reasons=reasons, groups=output,
         limitations=[
             "Exploratory contrasts, not equivalence tests or live-adoption approval",

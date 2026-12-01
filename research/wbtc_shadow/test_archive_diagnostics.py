@@ -115,6 +115,26 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(diagnostic["counts"]["unknown_event"], 1)
         self.assertEqual(diagnostic["counts"]["dropped_records"], 1)
         self.assertEqual(diagnostic["dropped_ranges"], [dict(first_line=5, last_line=5)])
+        self.assertEqual(diagnostic["counts"]["capture_disconnects"], 1)
+        self.assertEqual(diagnostic["counts"]["capture_decode_errors"], 0)
+        self.assertNotIn("capture_nonzero_exits", diagnostic["counts"])
+
+    def test_capture_losses_are_counted_from_disconnect_markers(self):
+        def marker(**details):
+            return json.dumps(dict(schema_version=2, event="archive_disconnected",
+                                   details=details))
+
+        events, diagnostic = read_archive([
+            marker(exit_code=1, decode_errors=5),
+            marker(exit_code=0, decode_errors=2),
+            marker(exit_code=0),
+            marker(exit_code=0, decode_errors=True),
+        ])
+        self.assertEqual(len(events), 4)
+        self.assertEqual(diagnostic["counts"]["capture_disconnects"], 4)
+        self.assertEqual(diagnostic["counts"]["capture_decode_errors"], 7)
+        self.assertEqual(diagnostic["counts"]["capture_decode_errors_unknown"], 2)
+        self.assertEqual(diagnostic["counts"]["capture_nonzero_exits"], 1)
 
     def test_huge_integers_are_classified_not_raised(self):
         huge = int("9" * 400)
@@ -125,11 +145,17 @@ class ArchiveTests(unittest.TestCase):
                             details=dict(session_id="s", effective_at_ms=True))),
             json.dumps(dict(schema_version=huge, event="market", details={})),
         ]
+        lines.append(json.dumps(dict(schema_version=2, event="collection_enabled",
+                                     details=dict(session_id="s", effective_at_ms=2**53))))
         events, diagnostic = read_archive(lines)
-        # A huge but real integer is a number; later stages reject it as a time.
-        self.assertEqual(len(events), 1)
-        self.assertEqual(diagnostic["counts"]["missing_evidence_time"], 1)
+        self.assertEqual(events, [])
+        self.assertEqual(diagnostic["counts"]["missing_evidence_time"], 3)
         self.assertEqual(diagnostic["counts"]["schema_mismatch"], 1)
+        self.assertEqual(diagnostic["counts"]["dropped_records"], 4)
+        for bound in (huge, float("1e300")):
+            with self.subTest(bound=bound), self.assertRaises(ValueError):
+                own_trade_index(dict(sender="bot.near", requested_from_ms=bound,
+                                     requested_until_ms=bound, trades=[]))
         document = dict(sender="bot.near", covered_from_ms=0, covered_until_ms=1000,
                         pending_enrichment_count=0, uncertain_enrichment_count=0,
                         isolated_count=0,

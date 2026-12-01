@@ -210,6 +210,24 @@ class ContrastTests(unittest.TestCase):
                     ),
                 )
 
+    def test_capture_decode_errors_need_the_archive_attestation(self):
+        def lossy():
+            reports = reports_fixture()
+            for report in reports.values():
+                report["input_diagnostics"] = [dict(
+                    source_index=0, dropped_ranges=[],
+                    counts=dict(capture_disconnects=2, capture_decode_errors=5,
+                                capture_decode_errors_unknown=1))]
+            return reports
+
+        unreviewed = compare_reports(lossy(), False, True)
+        self.assertEqual(unreviewed["withholding_reasons"],
+                         ["archive_boundaries_unverified", "capture_decode_errors_unreviewed"])
+        reviewed = compare_reports(lossy(), True, True)
+        self.assertEqual(reviewed["withholding_reasons"], [])
+        self.assertEqual(reviewed["capture_decode_errors"], 6)
+        self.assertEqual(compare_reports(reports_fixture(), True, True)["capture_decode_errors"], 0)
+
     def test_empty_longest_lookback_cohort_is_not_replaced(self):
         reports = reports_fixture()
         for report in reports.values():

@@ -95,8 +95,14 @@ OBSERVATION_EVENTS = ("market", "market_rejected", "market_unavailable")
 
 
 def is_number(value):
-    """True for a real int or finite float; bools and huge-int overflow excluded."""
-    return type(value) is int or (type(value) is float and math.isfinite(value))
+    """True for a real int or finite float of ordinary magnitude.
+
+    Excludes bools and anything beyond 2**53, which no timestamp or bound here
+    can reach and which would overflow or lose precision in float arithmetic.
+    """
+    return (
+        type(value) is int or (type(value) is float and math.isfinite(value))
+    ) and abs(value) < 2**53
 
 
 def percentile_interval(sorted_draws):
@@ -158,6 +164,17 @@ def read_archive(lines):
         if reason is None:
             name, details = payload["event"], payload["details"]
             fields = {}
+            if name == "archive_disconnected":
+                # Capture-side marker: entries it could not decode never reached
+                # the archive, so they are reported for review, not hidden.
+                counts["capture_disconnects"] += 1
+                errors = details.get("decode_errors")
+                if type(errors) is not int or errors < 0:
+                    counts["capture_decode_errors_unknown"] += 1
+                else:
+                    counts["capture_decode_errors"] += errors
+                if details.get("exit_code") != 0:
+                    counts["capture_nonzero_exits"] += 1
             if name in ("collection_enabled", "collection_disabled"):
                 fields["effective_at_ms"] = details.get("effective_at_ms")
             elif name in OBSERVATION_EVENTS:

@@ -71,6 +71,9 @@ additive diagnostics do not change eligibility, quotes or comparison definitions
 reasons (schema mismatch, invalid envelope, decode error, missing evidence time)
 and the line ranges of dropped runs, without copying any payload. Records with
 an event name outside the collector's fixed set are dropped as `unknown_event`.
+`capture_decode_errors` sums the entries the capture could not decode before each
+disconnect; they never reached the archive, so confirm a reconcile against Fly's
+log store covered them.
 `enable_alignment` checks that each enable transition shares its time with an
 observation request in the same session. The collector enables only at the start
 of a tick, so the one legitimate exception is a tick that ended disabled
@@ -248,8 +251,10 @@ PGSERVICE=zaciraci_readonly psql -X -qAt -v ON_ERROR_STOP=1 \
 
 Require `reconciled: true`. A transaction is unreconciled when its id cannot be
 parsed, ref_flow has no frame for it, the frame is not enriched, no trade row
-exists, fewer trade rows exist than the frame's `trade_count`, or the sender
-differs. The interval is in the bot's recording time, not block time, so widen it
+exists, no trade row has the input and output tokens the bot recorded, the sender
+differs, or the row count disagrees with the frame's `trade_count`. Only the
+token check can catch a receipt the parser failed to return: ingestion writes
+`trade_count` and the rows together. The interval is in the bot's recording time, not block time, so widen it
 by a few minutes on both sides of the export interval; an inverted interval
 reports `reconciled: false`. The output lists the accounts found in
 `trade_transactions`, which is also how to confirm the `sender` used for the

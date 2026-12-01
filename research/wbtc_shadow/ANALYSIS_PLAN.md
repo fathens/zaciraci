@@ -138,13 +138,19 @@ transition carries the same `requested_at_ms` as that tick's observation: the
 collector emits `collection_enabled` only at the start of a tick, so the one
 legitimate enable without a matching observation is a tick that ended disabled.
 Any other enable is unexplained, meaning a broken contract or lost records, and
-withholds inference.
+withholds inference. Each `archive_disconnected` marker carries the number of log
+entries the capture could not decode before that disconnect; those entries never
+reached the archive. The totals are reported (`capture_decode_errors`) and, while
+nonzero, withhold inference until the archive attestation is given.
 
 Attest archive boundaries (`--archive-verified`) only when the operational
 record shows the healthy start and the recorded stop, every outage longer than
 Fly's retention is listed, the final reconcile over the last days of the
-experiment recovered nothing further, and the input diagnostics report no
-dropped records. The bounds for this collection are start 1796097000
+experiment recovered nothing further, the input diagnostics report no dropped
+records, and every disconnect that reports decode errors or an unknown count was
+followed by a reconcile against Fly's log store while those entries were still
+retained. A state transition lost at capture and never recovered would remove a
+disabled interval, which gap eligibility cannot detect. The bounds for this collection are start 1796097000
 (2026-12-01 03:50:00 UTC) and the stop time actually recorded when collection is
 disabled; 1798516200 (2026-12-29 03:50:00 UTC) is the plan, not a substitute for
 the recorded value.
@@ -162,8 +168,10 @@ risk from arbitrarily delayed receipts.
 Before attesting upstream completeness (`--own-trades-verified`), run
 `reconcile_own_trades.sql` over the same interval. It matches the bot's own
 recorded transactions (`trade_transactions`) to ref_flow by transaction hash,
-requires every expected receipt of each transaction to be ingested, and must
-report `reconciled: true`. Its interval is in recording time, so widen it by a
+requires an ingested trade whose input and output tokens equal the swap the bot
+recorded, and must report `reconciled: true`. That token check is the part that
+is independent of ingestion; the frame's `trade_count` is written together with
+the rows and only reveals a damaged table. Its interval is in recording time, so widen it by a
 few minutes on both sides. The check is one-directional: it detects recorded
 trades that ingestion missed, not trades missing from both sources, and zero
 recorded trades is consistent with either no trading or no recording. State which
