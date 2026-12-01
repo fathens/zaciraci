@@ -31,9 +31,12 @@ lookback after seeing outcomes. Cap 0 is a control, not a positive-gain candidat
 
 Pre-start observations may supply causal baseline history and own-trade lookback,
 but are not experiment orders. Include only hourly targets at or after the
-recorded healthy start whose full required window, including endpoint tolerance,
-ends no later than the recorded stop. Keep excluded boundary counts separately.
-Do not silently expand the experiment to make a window complete.
+recorded healthy start for which `target + 120 + 150 * 60 + 120` seconds (start
+tolerance, window, endpoint tolerance) is no later than the recorded stop. The
+test uses the scheduled target, never the arrival time of the first sample, so
+the population does not depend on what was observed. Keep excluded boundary
+counts separately. Do not silently expand the experiment to make a window
+complete.
 
 ## Decision 1: keep observed-time gap eligibility
 
@@ -125,6 +128,18 @@ same authenticated source, so they are analysed as ordinary observations:
 - Record every recovery, outage, restart and setting change in the operational
   record, and keep the backfill files and recovery log with the archive.
 
+Archive checks. A record is accepted only with schema version 2, a valid
+envelope, an event name from the collector's fixed set (or the capture's
+`archive_disconnected`) and the time its type needs. Anything else is dropped and
+counted by reason with its line range, never silently skipped; the comparison
+refuses an input with dropped records. Records are split on the newline
+character only. `enable_alignment` checks the collector contract that an enable
+transition carries the same `requested_at_ms` as that tick's observation: the
+collector emits `collection_enabled` only at the start of a tick, so the one
+legitimate enable without a matching observation is a tick that ended disabled.
+Any other enable is unexplained, meaning a broken contract or lost records, and
+withholds inference.
+
 Attest archive boundaries (`--archive-verified`) only when the operational
 record shows the healthy start and the recorded stop, every outage longer than
 Fly's retention is listed, the final reconcile over the last days of the
@@ -139,13 +154,17 @@ the recorded value.
 Absence of own trades is claimed only from a ref_flow export whose completeness
 counts are zero, which carries the receipt guard (`completeness_from_ms`, at
 least 10 minutes before the requested start) and which covers 1440 minutes before
-the first window. The guard is a finite margin: it reduces, and cannot bound, the
+the first window. An export without the guard still establishes the trades it
+lists, but every other window is unknown, in the analyzer as well as in the
+comparison. The guard is a finite margin: it reduces, and cannot bound, the
 risk from arbitrarily delayed receipts.
 
 Before attesting upstream completeness (`--own-trades-verified`), run
 `reconcile_own_trades.sql` over the same interval. It matches the bot's own
-recorded transactions (`trade_transactions`) to ref_flow by transaction hash and
-must report `reconciled: true`. The check is one-directional: it detects recorded
+recorded transactions (`trade_transactions`) to ref_flow by transaction hash,
+requires every expected receipt of each transaction to be ingested, and must
+report `reconciled: true`. Its interval is in recording time, so widen it by a
+few minutes on both sides. The check is one-directional: it detects recorded
 trades that ingestion missed, not trades missing from both sources, and zero
 recorded trades is consistent with either no trading or no recording. State which
 of those the operational record supports. Any unreconciled transaction withholds
@@ -160,13 +179,28 @@ Retain zero-observation dates. Recompute both means and their difference within
 each draw; do not subtract bounds from separately bootstrapped reports.
 
 Use 2,000 draws, seed 20261128 and percentile endpoints matching the existing
-analyzer. Require at least 14 observed UTC days for each nonempty cohort involved
-in a contrast and at least 1,900 valid draws. These thresholds are operational
-minimums, not proof of independence or adequate statistical power. Keep counts
-and point estimates when a CI cannot be supplied, but label inference withheld.
+analyzer. A contrast `mean(C_L) - mean(C1440)` gets an interval only when all
+three of these hold; otherwise it is withheld with the reason named:
+
+- C_L and C1440 each have rows on at least 14 UTC days
+  (`insufficient_observed_days`).
+- The difference cohort `C_L minus C1440` has rows on at least 14 UTC days
+  (`insufficient_difference_days`). Because C1440 is a subset of C_L, the whole
+  difference of means comes from these rows:
+  `(|D| / |C_L|) * (mean(D) - mean(C1440))`. Without this floor a handful of rows
+  on three days can produce an interval that excludes zero.
+- At least 1,900 of the 2,000 draws are valid (`insufficient_valid_draws`).
+
+These thresholds are operational minimums, not proof of independence or adequate
+statistical power. Keep counts and point estimates when a CI cannot be supplied,
+but label inference withheld. When prerequisites are unverified the output keeps
+what the data alone would have said in `underlying_status` and
+`underlying_reason`, next to the final withheld status.
 
 - Missing/unverified own-trade coverage, non-nested cohorts, mismatched common
   outcomes or unexplained archive boundaries: withhold the affected comparison.
+- Nonzero collection diagnostics, dropped archive records or an unexplained
+  enable transition (see Archive checks): withhold every contrast.
 - Empty C1440: withhold lookback sensitivity inference; do not substitute 120.
 - An empty difference cohort means no membership change for that contrast, not
   proof that earlier trades have no reserve impact. Record structural equality
@@ -214,10 +248,13 @@ Still required at analysis time, per run, before any attestation flag is used:
       run the reconciliation query; record both outputs' hashes.
 - [ ] Inspect `collection_diagnostics`, `input_diagnostics` and `enable_alignment`.
 
-Known limit: the collector passes one `requested_at_ms` to both the tick-start
-enable event and that tick's observation. That contract is checked on archived
-data by `enable_alignment`, not by a collector-level test of the polling loop;
-an enable observed after a request is legitimately later than the request time.
+Known limit: the `requested_at_ms` contract is verified on archived data by
+`enable_alignment`, not by a collector-level test of the polling loop. It can
+only judge enables that reached the archive.
+
+The attestation flags are recorded in the comparison output as
+`operator_attested` or `not_attested`; they are an operator's statement, not a
+check performed by the tool.
 
 `compare_lookbacks.py` runs the four analyses on the same input and implements
 common-coverage cohorts and joint contrasts. It records input and source hashes.

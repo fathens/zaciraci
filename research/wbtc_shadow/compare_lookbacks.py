@@ -9,10 +9,23 @@ import math
 from pathlib import Path
 import random
 import statistics
+import sys
 
-from analyze_wbtc_shadow import analyze, read_archive
+from analyze_wbtc_shadow import (
+    BOOTSTRAP_BLOCK_DAYS,
+    BOOTSTRAP_DRAWS,
+    BOOTSTRAP_SEED,
+    LONGEST_LOOKBACK_MINUTES,
+    MIN_OBSERVED_DAYS,
+    MIN_VALID_DRAWS,
+    analyze,
+    is_number,
+    percentile_interval,
+    read_archive_file,
+)
 
-LOOKBACKS = (120, 240, 480, 1440)
+LOOKBACKS = (120, 240, 480, LONGEST_LOOKBACK_MINUTES)
+PRIMARY_SIZES = tuple(Decimal(value) for value in (1, 5, 10, 20))
 
 
 def identity(row):
@@ -61,8 +74,19 @@ def joint_contrast(short, reference, first_day, last_day):
     if short_index.keys() == reference_index.keys():
         result.update(status="structural_equality", reason="no_membership_change")
         return result
-    if min(summary["observed_days"], anchor["observed_days"]) < 14:
+    if min(summary["observed_days"], anchor["observed_days"]) < MIN_OBSERVED_DAYS:
         result["reason"] = "insufficient_observed_days"
+        return result
+    # The whole difference of means comes from the rows only the shorter lookback
+    # keeps, so that cohort needs the same minimum spread of days.
+    difference_days = {
+        int(row["time"] // 86400)
+        for key, row in short_index.items()
+        if key not in reference_index
+    }
+    result["difference_observed_days"] = len(difference_days)
+    if len(difference_days) < MIN_OBSERVED_DAYS:
+        result["reason"] = "insufficient_difference_days"
         return result
     daily = []
     for rows in (short, reference):
@@ -73,14 +97,14 @@ def joint_contrast(short, reference, first_day, last_day):
             (sum(buckets[day]), len(buckets[day]))
             for day in range(first_day, last_day + 1)
         ])
-    rng = random.Random(20261128)
+    rng = random.Random(BOOTSTRAP_SEED)
     draws = []
     days = last_day - first_day + 1
-    for _ in range(2000):
+    for _ in range(BOOTSTRAP_DRAWS):
         selected = []
         while len(selected) < days:
             start = rng.randrange(days)
-            selected.extend((start + offset) % days for offset in range(3))
+            selected.extend((start + offset) % days for offset in range(BOOTSTRAP_BLOCK_DAYS))
         selected = selected[:days]
         means = []
         for calendar in daily:
@@ -91,11 +115,11 @@ def joint_contrast(short, reference, first_day, last_day):
         if len(means) == 2:
             draws.append(means[0] - means[1])
     result["valid_draws"] = len(draws)
-    if len(draws) < 1900:
+    if len(draws) < MIN_VALID_DRAWS:
         result["reason"] = "insufficient_valid_draws"
         return result
     draws.sort()
-    interval = [draws[int(0.025 * len(draws))], draws[int(0.975 * len(draws))]]
+    interval = percentile_interval(draws)
     result.update(
         ci95_bps=interval,
         status="exploratory_sensitivity" if interval[0] > 0 or interval[1] < 0
@@ -112,15 +136,14 @@ def compare_reports(reports, archive_verified=False, own_trades_verified=False):
         base["max_pool_age_seconds"], base["max_gap_seconds"]) != (2, 150, 30, 180):
         raise ValueError("Settings do not match the frozen primary protocol")
     start, end = base["experiment_start"], base["experiment_end"]
-    if not all(type(value) in (int, float) and math.isfinite(value)
-               for value in (start, end)) or start >= end:
+    if not is_number(start) or not is_number(end) or start >= end:
         raise ValueError("Require explicit finite experiment bounds")
     settings = (
         "schema_version", "window_minutes", "max_pool_age_seconds", "max_gap_seconds",
         "experiment_start", "experiment_end", "own_trade_coverage",
         "observation_counts", "collection_diagnostics", "disabled_intervals",
         "excluded_disabled_windows", "excluded_boundary_windows",
-        "input_diagnostics",
+        "input_diagnostics", "enable_alignment",
     )
     indexes = {}
     for lookback in LOOKBACKS:
@@ -162,15 +185,18 @@ def compare_reports(reports, archive_verified=False, own_trades_verified=False):
         reasons.append("receipt_completeness_guard_missing")
     if any(base["collection_diagnostics"].values()):
         reasons.append("collection_diagnostics_require_review")
+    if base["enable_alignment"]["unexplained"]:
+        reasons.append("enable_alignment_requires_review")
+    # The CLI refuses dropped records outright; this keeps library callers safe too.
     if any(item["counts"].get("dropped_records", 0) for item in base["input_diagnostics"]):
         reasons.append("archive_records_dropped")
     groups = defaultdict(set)
     for key, row in indexes[120].items():
         group = row["size_near"], row["side"], row["cap_minutes"]
         groups[(*group, "all_hours")].add(key)
-        groups[(*group, "near_00utc")]
+        near = groups.setdefault((*group, "near_00utc"), set())
         if int(row["time"] // 3600) % 24 in (23, 0, 1):
-            groups[(*group, "near_00utc")].add(key)
+            near.add(key)
     output = []
     for (size, side, cap, subset), population in sorted(groups.items()):
         common = {key for key in population if indexes[120][key]["longest_lookback_covered"]}
@@ -200,6 +226,9 @@ def compare_reports(reports, archive_verified=False, own_trades_verified=False):
                 rows(cohorts[lookback]), rows(cohorts[1440]),
                 math.floor(start / 86400), math.ceil(end / 86400) - 1,
             )
+            # Keep what the data alone would have said next to the final status.
+            contrast.update(underlying_status=contrast["status"],
+                            underlying_reason=contrast["reason"])
             if reasons:
                 contrast.update(status="withheld", reason="prerequisites_unverified", ci95_bps=None)
             elif cap == 0:
@@ -226,6 +255,11 @@ def compare_reports(reports, archive_verified=False, own_trades_verified=False):
     return dict(
         protocol="observed_gap_common_coverage_v1",
         experiment_start=start, experiment_end=end,
+        attestations=dict(
+            archive_boundaries="operator_attested" if archive_verified else "not_attested",
+            upstream_own_trade_completeness="operator_attested"
+            if own_trades_verified else "not_attested",
+        ),
         withholding_reasons=reasons, groups=output,
         limitations=[
             "Exploratory contrasts, not equivalence tests or live-adoption approval",
@@ -247,18 +281,19 @@ def main():
     args = parser.parse_args()
     events, sources, diagnostics = [], [], []
     for name in args.logs:
-        data = Path(name).read_bytes()
-        sources.append(dict(path=name, sha256=hashlib.sha256(data).hexdigest()))
-        accepted, diagnostic = read_archive(data.decode("utf-8", errors="replace").splitlines())
+        accepted, diagnostic, digest = read_archive_file(name)
+        if any(source["sha256"] == digest for source in sources):
+            raise ValueError("Duplicate archive input")
         if diagnostic["counts"].get("dropped_records", 0):
             raise ValueError("Unsupported archive record; inspect input diagnostics first")
+        sources.append(dict(path=name, sha256=digest))
         events.extend(accepted)
-        diagnostics.append(dict(source_index=len(diagnostics), **diagnostic))
+        diagnostics.append(dict(source_index=len(diagnostics), sha256=digest, **diagnostic))
     data = Path(args.own_trades).read_bytes()
     own_trades = json.loads(data)
     reports = {
         lookback: analyze(
-            events, sizes=tuple(Decimal(value) for value in (1, 5, 10, 20)),
+            events, sizes=PRIMARY_SIZES,
             own_trades=own_trades, own_lookback_minutes=lookback,
             experiment_start=args.experiment_start, experiment_end=args.experiment_end,
             input_diagnostics=diagnostics,
@@ -275,4 +310,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, OSError) as error:
+        sys.exit(f"error: {error}")
