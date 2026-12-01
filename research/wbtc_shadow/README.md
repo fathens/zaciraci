@@ -37,6 +37,13 @@ Fly CLI. Enable JSON info logs. Keep the existing single Fly instance.
 python research/wbtc_shadow/capture_wbtc_logs.py --app zaciraci --directory /durable/path/wbtc-shadow
 ```
 
+The helper depends on the `fly logs --json` output format. Current flyctl prints
+each log entry over several lines, with only the entry's own braces in column
+zero; the helper reassembles those lines into one document and still accepts one
+compact document per line. If flyctl changes this layout, every entry fails to
+decode and nothing is archived, so confirm that events reach the files after
+installing or upgrading flyctl. A reconnect does not replay Fly's backlog.
+
 Verify minute `market` events and inspect `market_rejected`,
 `market_unavailable` and `worker_failed`.
 Check the first tick's `collection_enabled` or `collection_disabled` event too.
@@ -322,7 +329,8 @@ Self-review findings and decisions:
 - PostgreSQL would improve durability, but changing storage now would override the
   agreed log experiment. External capture is required; reconnect does not restore
   missing events. JSON arrays/malformed wrappers are rejected safely, and decode
-  errors are counted per stream connection instead of producing a log per line.
+  errors are counted per log entry and stream connection instead of producing a
+  log per line. Truncated or oversized entries count as one error each.
 
 ## Validation
 
@@ -352,5 +360,6 @@ database name happens to contain `test`.
 Rust tests use local HTTP mocks and pure validation fixtures for token orientation,
 prices, timestamps, body limits and typed RPC parsing. Python tests exercise causal
 baselines, fixed-input integer quotes, deadline latency, common-window censoring,
-daily bootstrap, duplicate/conflict handling and malformed log wrappers. No test
+daily bootstrap, duplicate/conflict handling, malformed log wrappers and
+reassembly of pretty-printed Fly log entries. No test
 submits a transaction or needs a live market API.

@@ -11,6 +11,43 @@ import time
 from analyze_wbtc_shadow import decode
 
 
+RECORD_LIMIT = 65536
+
+
+def records(lines):
+    """Yield one JSON document per Fly log entry.
+
+    Current flyctl pretty-prints every entry over several lines, with the braces
+    of the entry itself in column zero; older output was one compact document per
+    line. A truncated or oversized entry is yielded as-is so that decoding fails
+    and is counted, never repaired into a plausible event.
+    """
+    buffer = None
+    size = 0
+    oversized = False
+    for line in lines:
+        text = line.rstrip("\r\n")
+        if buffer is None:
+            if text == "{":
+                buffer, size, oversized = [line], len(line), False
+            elif text.strip():
+                yield line
+            continue
+        if text == "{":
+            yield "".join(buffer)
+            buffer, size, oversized = [line], len(line), False
+            continue
+        size += len(line)
+        if not oversized:
+            buffer.append(line)
+            oversized = size > RECORD_LIMIT
+        if text == "}":
+            yield "".join(buffer)
+            buffer = None
+    if buffer is not None:
+        yield "".join(buffer)
+
+
 def save(directory, payload):
     path = directory / (datetime.now(timezone.utc).strftime("%Y-%m-%d") + ".jsonl")
     with path.open("a") as handle:
@@ -34,7 +71,7 @@ def main():
             errors="replace",
         )
         try:
-            for line in process.stdout:
+            for line in records(process.stdout):
                 try:
                     event = decode(line, strict=True, require_wrapper=True)
                 except (ValueError, TypeError, KeyError, RecursionError) as error:
