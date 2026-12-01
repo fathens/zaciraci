@@ -242,17 +242,17 @@ class ReconcileTests(unittest.TestCase):
                 f"'1970-01-01 00:00:{second:02d}', 'period');"
             )
 
-        def trade(tx_hash, sender):
+        def trade(tx_hash, sender, token_out="btc"):
             return (
                 "INSERT INTO ref_flow_trades (receipt_id, tx_hash, block_height, block_time, "
                 "sender, route, pool_ids, hop_tokens_in, hop_tokens_out, hop_amounts_in, "
                 "hop_amounts_out, token_in, amount_in, token_out, amount_out) "
                 f"VALUES ('r_{tx_hash}', '{tx_hash}', 1, '1970-01-01 00:00:01', '{sender}', "
-                "'swap', ARRAY[974], ARRAY['near'], ARRAY['btc'], ARRAY[1], ARRAY[1], "
-                "'near', 1, 'btc', 1);"
+                f"'swap', ARRAY[974], ARRAY['near'], ARRAY['{token_out}'], ARRAY[1], ARRAY[1], "
+                f"'near', 1, '{token_out}', 1);"
             )
 
-        good, late, bare, alien, absent, partial = (letter * 44 for letter in "ABCDEF")
+        good, late, bare, alien, absent, partial, detour = (letter * 44 for letter in "ABCDEFG")
         psql(sql=f"CREATE SCHEMA {schema}")
         env["PGOPTIONS"] = f"-c search_path={schema} -c timezone=Asia/Tokyo"
         try:
@@ -288,27 +288,34 @@ class ReconcileTests(unittest.TestCase):
                 # Trailing junk must fail the anchored pattern, not match its prefix.
                 + record(f"Tx(account=bot.near, hash={good})x", 7)
                 + record(f"Tx(account=bot.near, hash={partial})", 8)
+                + record(f"Tx(account=bot.near, hash={detour})", 9)
                 + "INSERT INTO ref_flow_txs (tx_hash, block_time) "
                 f"VALUES ('{late}', '1970-01-01 00:00:02');"
                 "INSERT INTO ref_flow_txs (tx_hash, block_time, enriched_at, trade_count) VALUES "
                 f"('{bare}', '1970-01-01 00:00:03', '1970-01-02', 0), "
                 f"('{alien}', '1970-01-01 00:00:04', '1970-01-02', 1), "
-                # Two receipts expected, only one ingested.
-                f"('{partial}', '1970-01-01 00:00:08', '1970-01-02', 2);"
+                # A damaged table: the frame claims two rows, one exists.
+                f"('{partial}', '1970-01-01 00:00:08', '1970-01-02', 2), "
+                # The parser kept an unrelated receipt and lost the recorded near->btc
+                # swap. Ingestion is self-consistent, so only the route check sees it.
+                f"('{detour}', '1970-01-01 00:00:09', '1970-01-02', 1);"
                 + trade(alien, "other.near")
                 + trade(partial, "bot.near")
+                + trade(detour, "bot.near", token_out="usdt")
             )
             broken = reconcile()
-            self.assertEqual(broken["recorded_count"], 8)
+            self.assertEqual(broken["recorded_count"], 9)
             self.assertEqual(broken["trade_count_mismatch_count"], 1)
+            self.assertEqual(broken["route_mismatch_count"], 1)
             self.assertEqual(broken["not_enriched_count"], 1)
             self.assertEqual(broken["without_trade_rows_count"], 1)
             self.assertEqual(broken["sender_mismatch_count"], 1)
             self.assertEqual(broken["missing_from_ref_flow_txs_count"], 1)
             self.assertEqual(broken["unparsed_tx_id_count"], 2)
-            self.assertEqual(broken["unreconciled_count"], 7)
+            self.assertEqual(broken["unreconciled_count"], 8)
             self.assertEqual(
-                broken["unreconciled_tx_hashes"], sorted([late, bare, alien, absent, partial])
+                broken["unreconciled_tx_hashes"],
+                sorted([late, bare, alien, absent, partial, detour]),
             )
             self.assertFalse(broken["reconciled"])
             self.assertEqual(reconcile(until_ms=1500)["unreconciled_count"], 0)

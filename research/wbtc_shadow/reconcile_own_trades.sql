@@ -12,7 +12,8 @@ WITH bounds AS (
 ), recorded AS (
     -- tx_id is the Display form of SentTx: `Tx(account=<account>, hash=<base58 hash>)`.
     -- A changed format leaves every row unparsed, which reports reconciled=false.
-    SELECT parts[1] AS account, parts[2] AS tx_hash
+    SELECT parts[1] AS account, parts[2] AS tx_hash,
+           transactions.from_token, transactions.to_token
     FROM trade_transactions AS transactions
     CROSS JOIN bounds
     LEFT JOIN LATERAL regexp_match(
@@ -28,22 +29,28 @@ WITH bounds AS (
            recorded.tx_hash IS NOT NULL AND frames.tx_hash IS NULL AS missing_frame,
            frames.tx_hash IS NOT NULL AND frames.enriched_at IS NULL AS not_enriched,
            frames.enriched_at IS NOT NULL AND ingested.trade_rows = 0 AS without_trade,
-           -- A transaction with several receipts must have all of them ingested.
+           -- Ingestion writes trade_count and the rows together, so this only
+           -- detects a damaged table, never a receipt the parser failed to return.
            frames.enriched_at IS NOT NULL AND ingested.trade_rows > 0
                AND frames.trade_count IS DISTINCT FROM ingested.trade_rows AS trade_count_mismatch,
+           -- Independent of ingestion: the swap the bot recorded must appear among
+           -- the ingested rows. A parser that dropped that receipt leaves no such row.
+           ingested.trade_rows > 0 AND ingested.route_rows = 0 AS route_mismatch,
            ingested.trade_rows > 0 AND ingested.sender_rows < ingested.trade_rows AS sender_mismatch
     FROM recorded
     LEFT JOIN ref_flow_txs AS frames ON frames.tx_hash = recorded.tx_hash
     CROSS JOIN LATERAL (
         SELECT count(*) AS trade_rows,
-               count(*) FILTER (WHERE trades.sender = recorded.account) AS sender_rows
+               count(*) FILTER (WHERE trades.sender = recorded.account) AS sender_rows,
+               count(*) FILTER (WHERE trades.token_in = recorded.from_token
+                                  AND trades.token_out = recorded.to_token) AS route_rows
         FROM ref_flow_trades AS trades
         WHERE trades.tx_hash = recorded.tx_hash
     ) AS ingested
 ), flagged AS (
     -- The individual flags can overlap; unreconciled_count is authoritative.
     SELECT *, (unparsed OR missing_frame OR not_enriched OR without_trade
-               OR trade_count_mismatch OR sender_mismatch) AS unreconciled
+               OR trade_count_mismatch OR route_mismatch OR sender_mismatch) AS unreconciled
     FROM checked
 )
 SELECT jsonb_build_object(
@@ -61,6 +68,7 @@ SELECT jsonb_build_object(
     'not_enriched_count', count(*) FILTER (WHERE flagged.not_enriched),
     'without_trade_rows_count', count(*) FILTER (WHERE flagged.without_trade),
     'trade_count_mismatch_count', count(*) FILTER (WHERE flagged.trade_count_mismatch),
+    'route_mismatch_count', count(*) FILTER (WHERE flagged.route_mismatch),
     'sender_mismatch_count', count(*) FILTER (WHERE flagged.sender_mismatch),
     'unreconciled_count', count(*) FILTER (WHERE flagged.unreconciled),
     'unreconciled_tx_hashes', COALESCE(
