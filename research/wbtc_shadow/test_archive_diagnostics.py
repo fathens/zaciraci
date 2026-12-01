@@ -1,9 +1,17 @@
 import copy
+import hashlib
 import json
 from pathlib import Path
+import tempfile
 import unittest
 
-from analyze_wbtc_shadow import decode, enable_alignment, own_trade_index, read_archive
+from analyze_wbtc_shadow import (
+    decode,
+    enable_alignment,
+    own_trade_index,
+    read_archive,
+    read_archive_file,
+)
 
 
 class ArchiveTests(unittest.TestCase):
@@ -68,29 +76,84 @@ class ArchiveTests(unittest.TestCase):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 own_trade_index({**document, key: value})
 
-    def test_enable_alignment_counts_shared_request_times(self):
-        def state(session, at):
-            return dict(event="collection_enabled",
-                        details=dict(session_id=session, effective_at_ms=at))
+    def test_enable_alignment_explains_or_flags_every_enable(self):
+        def state(session, at, name="collection_enabled"):
+            return dict(event=name, details=dict(session_id=session, effective_at_ms=at))
 
         def request(session, at, name="market"):
             return dict(event=name, details=dict(session_id=session, requested_at_ms=at))
 
-        events = [
-            state("a", 1000), request("a", 1000),
-            state("a", 1000),
-            state("a", 61500), request("a", 61000, "market_unavailable"),
-            state("b", 1000),
-            dict(event="collection_disabled", details=dict(session_id="a", effective_at_ms=1000)),
-        ]
+        aligned = [state("a", 1000), request("a", 1000), state("a", 1000)]
+        same_tick = [state("b", 1000), state("b", 1400, "collection_disabled"),
+                     request("b", 61000)]
+        # The collector never emits an enable after a request: unexplained.
+        late = [request("c", 61000, "market_unavailable"), state("c", 61500),
+                request("c", 121000)]
+        lost = [state("d", 1000)]
+        other_session = [state("e", 1000), request("f", 1000)]
         self.assertEqual(
-            enable_alignment(events),
-            dict(enabled_events=3, aligned_with_request=1, without_matching_request=2),
+            enable_alignment(aligned + same_tick + late + lost + other_session),
+            dict(enabled_events=5, aligned_with_request=1,
+                 disabled_within_same_tick=1, unexplained=3),
         )
         self.assertEqual(
             enable_alignment([]),
-            dict(enabled_events=0, aligned_with_request=0, without_matching_request=0),
+            dict(enabled_events=0, aligned_with_request=0,
+                 disabled_within_same_tick=0, unexplained=0),
         )
+
+    def test_unknown_events_are_dropped_and_capture_markers_accepted(self):
+        def line(name, details=None):
+            return json.dumps(dict(schema_version=2, event=name, details=details or {}))
+
+        known = [line("worker_started"), line("worker_failed"), line("worker_skipped"),
+                 line("archive_disconnected", dict(exit_code=0, decode_errors=0))]
+        events, diagnostic = read_archive(known + [line("collection_paused_typo")])
+        self.assertEqual([event["event"] for event in events],
+                         ["worker_started", "worker_failed", "worker_skipped",
+                          "archive_disconnected"])
+        self.assertEqual(diagnostic["counts"]["unknown_event"], 1)
+        self.assertEqual(diagnostic["counts"]["dropped_records"], 1)
+        self.assertEqual(diagnostic["dropped_ranges"], [dict(first_line=5, last_line=5)])
+
+    def test_huge_integers_are_classified_not_raised(self):
+        huge = int("9" * 400)
+        lines = [
+            json.dumps(dict(schema_version=2, event="collection_enabled",
+                            details=dict(session_id="s", effective_at_ms=huge))),
+            json.dumps(dict(schema_version=2, event="collection_enabled",
+                            details=dict(session_id="s", effective_at_ms=True))),
+            json.dumps(dict(schema_version=huge, event="market", details={})),
+        ]
+        events, diagnostic = read_archive(lines)
+        # A huge but real integer is a number; later stages reject it as a time.
+        self.assertEqual(len(events), 1)
+        self.assertEqual(diagnostic["counts"]["missing_evidence_time"], 1)
+        self.assertEqual(diagnostic["counts"]["schema_mismatch"], 1)
+        document = dict(sender="bot.near", covered_from_ms=0, covered_until_ms=1000,
+                        pending_enrichment_count=0, uncertain_enrichment_count=0,
+                        isolated_count=0,
+                        trades=[dict(sender="bot.near", timestamp_ms=True, pools=[974])])
+        with self.assertRaises(ValueError):
+            own_trade_index(document)
+
+    def test_dropped_range_ends_at_last_dropped_record(self):
+        _, diagnostic = read_archive(["{", "", "", "{", "", ""])
+        self.assertEqual(diagnostic["dropped_ranges"], [dict(first_line=1, last_line=4)])
+
+    def test_file_reader_splits_only_on_newline(self):
+        record = dict(schema_version=2, event="market_unavailable",
+                      details=dict(session_id="s", scheduled_at_ms=1, requested_at_ms=1,
+                                   error="left\u2028right\x0bend"))
+        text = json.dumps(record, ensure_ascii=False) + "\r\n" + json.dumps(record) + "\n"
+        self.assertIn("\u2028", text)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "archive.jsonl"
+            path.write_bytes(text.encode())
+            events, diagnostic, digest = read_archive_file(path)
+        self.assertEqual(len(events), 2)
+        self.assertNotIn("dropped_records", diagnostic["counts"])
+        self.assertEqual(digest, hashlib.sha256(text.encode()).hexdigest())
 
 
 if __name__ == "__main__":

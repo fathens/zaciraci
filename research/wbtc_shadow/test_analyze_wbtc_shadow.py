@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from analyze_wbtc_shadow import (
+    RECEIPT_MARGIN_MS,
     WBTC,
     analyze,
     compare,
@@ -53,6 +54,16 @@ def event(timestamp):
                 near=book("NEARUSDT"),
             ),
         ),
+    )
+
+
+def guarded(document):
+    """Add the receipt guard that the export writes, for the document's start."""
+    start = document.get("requested_from_ms", document["covered_from_ms"])
+    return dict(
+        document,
+        completeness_from_ms=start - RECEIPT_MARGIN_MS,
+        receipt_margin_ms=RECEIPT_MARGIN_MS,
     )
 
 
@@ -345,7 +356,7 @@ class AnalysisTests(unittest.TestCase):
             covered_until_ms=1800 * 60000,
             trades=[dict(sender="bot.near", timestamp_ms=25 * 3600000, pools=[974])],
         )
-        result = analyze(events, sizes=(Decimal(1),), own_trades=document)
+        result = analyze(events, sizes=(Decimal(1),), own_trades=guarded(document))
         self.assertTrue(
             any(row["own_trade_status"] == "present" for row in result["orders"])
         )
@@ -417,7 +428,7 @@ class AnalysisTests(unittest.TestCase):
         previous_outcomes = None
         for lookback in (120, 240, 480, 1440):
             result = analyze(
-                events, sizes=(Decimal(1),), own_trades=document,
+                events, sizes=(Decimal(1),), own_trades=guarded(document),
                 own_lookback_minutes=lookback,
             )
             cohort = {
@@ -467,12 +478,12 @@ class AnalysisTests(unittest.TestCase):
                 dict(sender="bot.near", timestamp_ms=24 * 3600000 + 300000, pools=[974])
             ],
         )
-        result = analyze(events, sizes=(Decimal(1),), own_trades=document)
+        result = analyze(events, sizes=(Decimal(1),), own_trades=guarded(document))
         rows = [row for row in result["orders"] if row["time"] == 25 * 3600]
         self.assertTrue(all(row["own_trade_status"] == "present" for row in rows))
         document["trades"] = []
         document["covered_from_ms"] = 24 * 3600000
-        rows = analyze(events, sizes=(Decimal(1),), own_trades=document)["orders"]
+        rows = analyze(events, sizes=(Decimal(1),), own_trades=guarded(document))["orders"]
         self.assertTrue(
             all(
                 row["own_trade_status"] == "unknown"
@@ -482,7 +493,46 @@ class AnalysisTests(unittest.TestCase):
         )
         document["trades"] = [dict(sender="bot.near", timestamp_ms=0, pools=[974])]
         with self.assertRaises(ValueError):
-            analyze(events, own_trades=document)
+            analyze(events, own_trades=guarded(document))
+
+    def test_export_without_receipt_guard_cannot_declare_absence(self):
+        events = [event(minute * 60) for minute in range(1801)]
+        document = dict(
+            sender="bot.near",
+            pending_enrichment_count=0,
+            uncertain_enrichment_count=0,
+            isolated_count=0,
+            covered_from_ms=-1440 * 60000,
+            covered_until_ms=2000 * 60000,
+            trades=[dict(sender="bot.near", timestamp_ms=21 * 3600000, pools=[974])],
+        )
+        legacy = analyze(events, sizes=(Decimal(1),), own_trades=document)
+        self.assertFalse(legacy["own_trade_coverage"]["absence_eligible"])
+        self.assertFalse(legacy["own_trade_coverage"]["receipt_guard_present"])
+        statuses = {row["own_trade_status"] for row in legacy["orders"]}
+        self.assertEqual(statuses, {"present", "unknown"})
+        current = analyze(events, sizes=(Decimal(1),), own_trades=guarded(document))
+        self.assertTrue(current["own_trade_coverage"]["absence_eligible"])
+        self.assertIn(
+            "absent_in_covered_window",
+            {row["own_trade_status"] for row in current["orders"]},
+        )
+
+    def test_boundary_population_does_not_depend_on_first_sample_time(self):
+        end = 28 * 3600
+        late = [event(minute * 60) for minute in range(1801) if minute != 25 * 60]
+        for events in ([event(minute * 60) for minute in range(1801)], late):
+            result = analyze(events, sizes=(Decimal(1),), experiment_start=25 * 3600,
+                             experiment_end=end)
+            self.assertEqual({row["time"] for row in result["orders"]}, {25 * 3600})
+            self.assertEqual(result["excluded_boundary_windows"], 3)
+        tight = analyze(late, sizes=(Decimal(1),), experiment_start=25 * 3600,
+                        experiment_end=25 * 3600 + 9239)
+        self.assertEqual(tight["orders"], [])
+        self.assertEqual(tight["excluded_boundary_windows"], 3)
+        exact = analyze(late, sizes=(Decimal(1),), experiment_start=25 * 3600,
+                        experiment_end=25 * 3600 + 9240)
+        self.assertEqual({row["time"] for row in exact["orders"]}, {25 * 3600})
 
     def test_missing_start_uses_only_recent_prior_relative(self):
         events = [
@@ -552,7 +602,8 @@ class AnalysisTests(unittest.TestCase):
         document["pending_enrichment_count"] = 0
         self.assertEqual(own_trade_index(document), ([1], None, None))
         document.update(uncertain_enrichment_count=0, isolated_count=0)
-        self.assertEqual(own_trade_index(document), ([1], 0, 100))
+        self.assertEqual(own_trade_index(document), ([1], None, None))
+        self.assertEqual(own_trade_index(guarded(document)), ([1], 0, 100))
         for field in ("uncertain_enrichment_count", "isolated_count"):
             for count in (None, 1):
                 document[field] = count
