@@ -1,0 +1,5 @@
+{
+  "schema_version": 2,
+  "event": "collection_disabled",
+  "details": {"session_id": "fixture", "effective_at_ms": 1000000}
+}

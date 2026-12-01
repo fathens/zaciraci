@@ -657,7 +657,7 @@ fn test_value_type_result_string() {
 #[test]
 fn test_key_definitions_count() {
     // define_typed_config! に定義されたキーの数と一致すること
-    assert_eq!(KEY_DEFINITIONS.len(), 84);
+    assert_eq!(KEY_DEFINITIONS.len(), 85);
 }
 
 #[test]
@@ -1079,6 +1079,24 @@ fn test_trade_lst_carry_enabled_default() {
     let _env = EnvGuard::remove("TRADE_LST_CARRY_ENABLED");
     crate::config::store::remove("TRADE_LST_CARRY_ENABLED");
     assert!(!typed().trade_lst_carry_enabled());
+}
+
+#[test]
+#[serial]
+fn test_wbtc_shadow_defaults_and_runtime_override() {
+    let _enabled_env = EnvGuard::remove("WBTC_SHADOW_ENABLED");
+    crate::config::store::remove("WBTC_SHADOW_ENABLED");
+    assert!(!typed().wbtc_shadow_enabled());
+    assert!(
+        !KEY_DEFINITIONS
+            .iter()
+            .any(|definition| definition.key == "WBTC_SHADOW_RPC_URL")
+    );
+    {
+        let _enabled = ConfigGuard::new("WBTC_SHADOW_ENABLED", "true");
+        assert!(typed().wbtc_shadow_enabled());
+    }
+    assert!(!typed().wbtc_shadow_enabled());
 }
 
 #[test]
