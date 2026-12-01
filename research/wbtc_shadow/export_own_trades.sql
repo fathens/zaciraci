@@ -1,10 +1,16 @@
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL TIME ZONE 'UTC';
-WITH bounds AS (
+WITH margin AS (
+    -- Receipt-delay guard in ms. Keep equal to RECEIPT_MARGIN_MS in
+    -- analyze_wbtc_shadow.py; a test compares the two.
+    SELECT 600000::bigint AS receipt_margin_ms
+), bounds AS (
     SELECT :'sender'::text AS sender,
            :'from_ms'::bigint AS from_ms,
            :'until_ms'::bigint AS until_ms,
-           :'from_ms'::bigint - 600000 AS completeness_from_ms
+           :'from_ms'::bigint - margin.receipt_margin_ms AS completeness_from_ms,
+           margin.receipt_margin_ms
+    FROM margin
 ), enrichment AS (
     SELECT count(*) FILTER (WHERE transactions.enriched_at IS NULL) AS pending_enrichment_count,
            -- Keep aligned with ref_flow::collector::MAX_ENRICH_ATTEMPTS (3).
@@ -20,7 +26,7 @@ SELECT jsonb_build_object(
     'requested_from_ms', bounds.from_ms,
     'requested_until_ms', bounds.until_ms,
     'completeness_from_ms', bounds.completeness_from_ms,
-    'receipt_margin_ms', 600000,
+    'receipt_margin_ms', bounds.receipt_margin_ms,
     'pending_enrichment_count', enrichment.pending_enrichment_count,
     'isolated_count', enrichment.isolated_count,
     'uncertain_enrichment_count', enrichment.uncertain_enrichment_count,
