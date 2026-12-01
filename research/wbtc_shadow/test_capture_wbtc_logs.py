@@ -36,7 +36,7 @@ def decoded(lines):
     for record in records(lines):
         try:
             result.append(decode(record, strict=True, require_wrapper=True))
-        except ValueError:
+        except (ValueError, TypeError, KeyError, RecursionError):
             result.append("error")
     return result
 
@@ -79,6 +79,25 @@ class RecordTests(unittest.TestCase):
         (only,) = records(many)
         self.assertLess(len(only), 2 * RECORD_LIMIT)
 
+    def test_crlf_line_endings_are_reassembled(self):
+        payload = event()
+        lines = [line[:-1] + "\r\n" for line in pretty(entry(wrapped(payload)))]
+        self.assertEqual(decoded(lines + lines), [payload, payload])
+
+    def test_braces_and_newlines_inside_messages_do_not_split_entries(self):
+        payload = event()
+        noisy = pretty(entry("first\n{\n}\nlast"))
+        self.assertEqual(len(list(records(noisy))), 1)
+        lines = noisy + pretty(entry(wrapped(payload)))
+        self.assertEqual(decoded(lines), [None, payload])
+
+    def test_entry_cut_in_the_middle_of_a_line_is_an_error(self):
+        payload = event()
+        cut = pretty(entry(wrapped(payload)))[:3]
+        cut[-1] = cut[-1][:20]
+        self.assertEqual(decoded(cut), ["error"])
+        lines = cut[:-1] + [cut[-1] + "\n"] + pretty(entry(wrapped(payload)))
+        self.assertEqual(decoded(lines), ["error", payload])
 
 if __name__ == "__main__":
     unittest.main()
