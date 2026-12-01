@@ -26,7 +26,7 @@ def decode(line, strict=False, require_wrapper=False):
         return None
 
 
-def decode_payload(line, require_wrapper=False):
+def unwrap_payload(line, require_wrapper=False):
     if len(line) > 65536:
         raise ValueError("Log line exceeds size limit")
     payload = json.loads(line)
@@ -47,8 +47,16 @@ def decode_payload(line, require_wrapper=False):
             payload = json.loads(payload)
     if not isinstance(payload, dict):
         return None
+    return payload
+
+
+def decode_payload(line, require_wrapper=False):
+    payload = unwrap_payload(line, require_wrapper)
+    if payload is None:
+        return None
     if (
-        payload.get("schema_version") == 2
+        type(payload.get("schema_version")) is int
+        and payload["schema_version"] == 2
         and isinstance(payload.get("details"), dict)
         and isinstance(payload.get("event"), str)
     ):
@@ -63,6 +71,71 @@ def decode_payload(line, require_wrapper=False):
             raise ValueError("Research event exceeds size limit")
         return payload
     return None
+
+
+def read_archive(lines):
+    counts = Counter()
+    events, dropped_ranges = [], []
+    dropped_start = None
+    last_line = 0
+
+    def close_range(end):
+        if dropped_start is not None:
+            counts["dropped_ranges"] += 1
+            if len(dropped_ranges) < 100:
+                dropped_ranges.append(dict(first_line=dropped_start, last_line=end))
+            else:
+                counts["omitted_drop_ranges"] += 1
+
+    for number, line in enumerate(lines, 1):
+        last_line = number
+        if not line.strip():
+            continue
+        counts["nonblank_records"] += 1
+        reason = None
+        try:
+            payload = unwrap_payload(line)
+            if not isinstance(payload, dict) or "schema_version" not in payload:
+                reason = "invalid_envelope"
+            elif type(payload["schema_version"]) is not int or payload["schema_version"] != 2:
+                reason = "schema_mismatch"
+            else:
+                payload = decode_payload(line)
+                if payload is None:
+                    reason = "invalid_envelope"
+        except (ValueError, TypeError, RecursionError):
+            reason = "decode_error"
+        if reason is None:
+            name, details = payload["event"], payload["details"]
+            fields = {}
+            if name in ("collection_enabled", "collection_disabled"):
+                fields["effective_at_ms"] = details.get("effective_at_ms")
+            elif name in ("market", "market_rejected", "market_unavailable"):
+                for field in ("scheduled_at_ms", "requested_at_ms"):
+                    value = details.get(field)
+                    if type(value) not in (int, float) or not math.isfinite(value):
+                        counts["missing_or_invalid_" + field] += 1
+                observation = details.get("observation")
+                if isinstance(observation, dict):
+                    fields["observed_at_ms"] = observation.get("observed_at_ms")
+                else:
+                    fields["requested_at_ms"] = details.get("requested_at_ms")
+            for field, value in fields.items():
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    counts["missing_evidence_" + field] += 1
+                    reason = "missing_evidence_time"
+        if reason is not None:
+            counts[reason] += 1
+            counts["dropped_records"] += 1
+            if dropped_start is None:
+                dropped_start = number
+        else:
+            close_range(number - 1)
+            dropped_start = None
+            events.append(payload)
+            counts["accepted_records"] += 1
+    close_range(last_line)
+    return events, dict(counts=dict(counts), dropped_ranges=dropped_ranges)
 
 
 def normalize(raw, max_pool_age=30):
@@ -233,6 +306,26 @@ def compare(window, size, buy, cap):
     return dict(status="incomplete_execution")
 
 
+def censoring_breakdown(rows):
+    groups = defaultdict(Counter)
+    for row in rows:
+        key = (row["relative_sign"], row["relative_bin"], row["relative_source"])
+        groups[key][row["status"]] += 1
+    return [
+        dict(
+            relative_sign=sign,
+            absolute_relative_bin=relative_bin,
+            relative_source=source,
+            total=sum(counts.values()),
+            excluded=sum(counts.values()) - counts.get("complete", 0),
+            rate=(sum(counts.values()) - counts.get("complete", 0))
+            / sum(counts.values()),
+            status_counts=dict(sorted(counts.items())),
+        )
+        for (sign, relative_bin, source), counts in sorted(groups.items())
+    ]
+
+
 def summarize(rows, value_key="improvement_bps"):
     complete = [
         row
@@ -320,6 +413,16 @@ def own_trade_index(document):
     ):
         raise ValueError("Invalid own-trade export bounds")
     start, end = start / 1000, end / 1000
+    if "completeness_from_ms" in document or "receipt_margin_ms" in document:
+        guard = document.get("completeness_from_ms")
+        margin = document.get("receipt_margin_ms")
+        if (
+            not all(type(value) in (int, float) and math.isfinite(value)
+                    for value in (guard, margin))
+            or margin < 600000
+            or guard != document.get("requested_from_ms", document.get("covered_from_ms")) - margin
+        ):
+            raise ValueError("Invalid receipt completeness guard")
     pending = document.get("pending_enrichment_count")
     uncertain = document.get("uncertain_enrichment_count")
     isolated = document.get("isolated_count")
@@ -452,6 +555,31 @@ def collection_timeline(events):
     return intervals, diagnostics
 
 
+def enable_alignment(events):
+    """Count enable transitions that share their time with an observation request.
+
+    The collector emits a tick-start enable with the same requested_at_ms as that
+    tick's observation. An enable seen after a request legitimately has a later
+    time, so an unaligned event is context for review, not proof of a defect.
+    """
+    requests = {
+        (event["details"].get("session_id"), event["details"].get("requested_at_ms"))
+        for event in events
+        if event.get("event") in ("market", "market_rejected", "market_unavailable")
+    }
+    enabled = [
+        (event["details"].get("session_id"), event["details"].get("effective_at_ms"))
+        for event in events
+        if event.get("event") == "collection_enabled"
+    ]
+    aligned = sum(1 for key in set(enabled) if key in requests)
+    return dict(
+        enabled_events=len(set(enabled)),
+        aligned_with_request=aligned,
+        without_matching_request=len(set(enabled)) - aligned,
+    )
+
+
 def analyze(
     events,
     sizes=(Decimal(1), Decimal(5), Decimal(10), Decimal(20)),
@@ -460,7 +588,19 @@ def analyze(
     max_gap=180,
     own_trades=None,
     own_lookback_minutes=120,
+    experiment_start=None,
+    experiment_end=None,
+    input_diagnostics=None,
 ):
+    if (experiment_start is None) != (experiment_end is None) or (
+        experiment_start is not None
+        and (
+            not all(type(value) in (int, float) and math.isfinite(value)
+                    for value in (experiment_start, experiment_end))
+            or experiment_start >= experiment_end
+        )
+    ):
+        raise ValueError("Require both finite ordered experiment bounds")
     if (
         window_minutes < 150
         or not math.isfinite(max_gap)
@@ -477,6 +617,7 @@ def analyze(
     own_times, covered_from, covered_until = own_trade_index(own_trades)
     disabled, collection_diagnostics = collection_timeline(events)
     disabled_windows = 0
+    boundary_windows = 0
     schedule_times = []
     for item in events:
         if item.get("event") not in ("market", "market_rejected", "market_unavailable"):
@@ -489,10 +630,12 @@ def analyze(
     ]
     times = [sample["time"] for sample in samples]
     rows = []
-    if schedule_times:
+    if schedule_times or experiment_start is not None:
         for hour in range(
-            math.ceil(min(schedule_times) / 3600),
-            math.floor(max(schedule_times) / 3600) + 1,
+            math.ceil((experiment_start if experiment_start is not None
+                       else min(schedule_times)) / 3600),
+            math.floor((experiment_end if experiment_end is not None
+                        else max(schedule_times)) / 3600) + 1,
         ):
             target = hour * 3600
             if any(start <= target < end for start, end in disabled):
@@ -520,6 +663,9 @@ def analyze(
                     status = "baseline_warmup"
             start = window[0]["time"] if window else target
             finish = start + window_minutes * 60 + 120
+            if experiment_end is not None and finish > experiment_end:
+                boundary_windows += 1
+                continue
             if any(
                 disabled_start <= finish and disabled_end > target
                 for disabled_start, disabled_end in disabled
@@ -568,11 +714,27 @@ def analyze(
                         rows.append(
                             dict(
                                 time=target,
+                                window_start=start,
+                                window_end=finish,
+                                longest_lookback_covered=(
+                                    covered_from is not None
+                                    and covered_from <= start - 1440 * 60
+                                    and covered_until >= finish
+                                ),
                                 size_near=str(size),
                                 side="buy" if buy else "sell",
                                 cap_minutes=cap,
                                 own_trade_status=own_status,
                                 relative_bin=relative_bin,
+                                relative_sign=(
+                                    "unknown"
+                                    if relative is None
+                                    else "positive"
+                                    if relative > 0
+                                    else "negative"
+                                    if relative < 0
+                                    else "zero"
+                                ),
                                 relative_source=relative_source,
                                 relative_proxy_age_seconds=relative_age_seconds,
                                 **outcome,
@@ -625,6 +787,7 @@ def analyze(
                         subset=subset,
                         cohort=cohort,
                         censoring_by_absolute_relative_bps=censoring,
+                        censoring_by_sign_source=censoring_breakdown(cohort_rows),
                         own_trade_counts=dict(
                             Counter(row["own_trade_status"] for row in cohort_rows)
                         ),
@@ -636,13 +799,18 @@ def analyze(
                 )
     return dict(
         schema_version=2,
+        input_diagnostics=input_diagnostics or [],
         observation_counts=counts,
         valid_observations=len(samples),
         window_minutes=window_minutes,
         max_pool_age_seconds=max_pool_age,
         max_gap_seconds=max_gap,
         own_lookback_minutes=own_lookback_minutes,
+        experiment_start=experiment_start,
+        experiment_end=experiment_end,
+        excluded_boundary_windows=boundary_windows,
         own_trade_coverage=dict(
+            receipt_guard_present=bool(own_trades and "completeness_from_ms" in own_trades),
             uncertain_enrichment_count=own_trades.get("uncertain_enrichment_count")
             if own_trades
             else None,
@@ -653,6 +821,30 @@ def analyze(
             absence_eligible=covered_from is not None,
         ),
         collection_diagnostics=collection_diagnostics,
+        enable_alignment=enable_alignment(events),
+        censoring_diagnostics=[
+            {
+                key: report[key]
+                for key in (
+                    "size_near",
+                    "cap_minutes",
+                    "side",
+                    "subset",
+                    "cohort",
+                    "status_counts",
+                    "censoring_by_sign_source",
+                )
+            }
+            for report in reports
+        ],
+        disabled_intervals=[
+            dict(
+                start_epoch_seconds=start,
+                end_epoch_seconds=end if math.isfinite(end) else None,
+                open_ended=not math.isfinite(end),
+            )
+            for start, end in disabled
+        ],
         excluded_disabled_windows=disabled_windows,
         diagnostics={
             field: dict(
@@ -687,18 +879,18 @@ def main():
     parser.add_argument("--max-pool-age", type=int, default=30)
     parser.add_argument("--max-gap", type=float, default=180)
     parser.add_argument("--own-lookback-minutes", type=float, default=120)
+    parser.add_argument("--experiment-start", type=float, help="UTC epoch seconds")
+    parser.add_argument("--experiment-end", type=float, help="UTC epoch seconds")
     parser.add_argument(
         "--own-trades", help="JSON export with sender, coverage and pool-tagged trades"
     )
     args = parser.parse_args()
-    events = []
+    events, input_diagnostics = [], []
     for path in args.logs:
         with open(path, encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                if line.strip():
-                    event = decode(line)
-                    if event is not None:
-                        events.append(event)
+            accepted, diagnostic = read_archive(handle)
+            events.extend(accepted)
+            input_diagnostics.append(dict(source_index=len(input_diagnostics), **diagnostic))
     sizes = tuple(Decimal(size) for size in args.sizes.split(","))
     own_trades = None
     if args.own_trades:
@@ -714,6 +906,9 @@ def main():
                 args.max_gap,
                 own_trades,
                 args.own_lookback_minutes,
+                args.experiment_start,
+                args.experiment_end,
+                input_diagnostics,
             ),
             indent=2,
             allow_nan=False,

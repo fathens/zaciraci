@@ -1,0 +1,9 @@
+[
+  {"schema_version":2,"event":"collection_enabled","details":{"session_id":"fixture","effective_at_ms":1000}},
+  {"shadow_market_event":{"schema_version":2,"event":"collection_enabled","details":{"session_id":"fixture","effective_at_ms":1000}}},
+  {"message":"{\"shadow_market_event\":{\"schema_version\":2,\"event\":\"collection_enabled\",\"details\":{\"session_id\":\"fixture\",\"effective_at_ms\":1000}}}"},
+  {"schema_version":1,"event":"collection_enabled","details":{"effective_at_ms":1000}},
+  {"schema_version":3,"event":"collection_enabled","details":{"effective_at_ms":1000}},
+  {"schema_version":2.0,"event":"collection_enabled","details":{"effective_at_ms":1000}},
+  {"schema_version":2,"event":"collection_enabled","details":{}}
+]
