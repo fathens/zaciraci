@@ -57,8 +57,27 @@ output: `reports` and `orders` contain comparison outcomes.
 ```bash
 set -o pipefail
 python research/wbtc_shadow/analyze_wbtc_shadow.py /durable/path/wbtc-shadow/*.jsonl \
-  | jq '{collection_diagnostics, observation_counts, diagnostics, own_trade_coverage, valid_observations, excluded_disabled_windows}'
+  | jq '{collection_diagnostics, observation_counts, diagnostics, own_trade_coverage, valid_observations, excluded_disabled_windows, disabled_intervals, censoring_diagnostics, input_diagnostics, enable_alignment}'
 ```
+
+`censoring_diagnostics` contains counts only, separated by size,
+cap, side, UTC subset and own-trade cohort. Each bin retains the sign of the
+baseline-relative pool/CEX deviation (not multiplied by order direction), absolute magnitude,
+initial/proxy/unknown source and exclusion status. Empty cohorts have empty bins,
+not zero measured censoring. `disabled_intervals` lists inferred disabled ranges
+in UTC epoch seconds; a null end means an open tail, not a known stop time. These
+additive diagnostics do not change eligibility, quotes or comparison definitions.
+`input_diagnostics` reports, per input file, accepted and dropped records, drop
+reasons (schema mismatch, invalid envelope, decode error, missing evidence time)
+and the line ranges of dropped runs, without copying any payload. Records with
+an event name outside the collector's fixed set are dropped as `unknown_event`.
+`capture_decode_errors` sums the entries the capture could not decode before each
+disconnect; they never reached the archive, so confirm a reconcile against Fly's
+log store covered them.
+`enable_alignment` checks that each enable transition shares its time with an
+observation request in the same session. The collector enables only at the start
+of a tick, so the one legitimate exception is a tick that ended disabled
+(`disabled_within_same_tick`); `unexplained` must be zero.
 
 If a verified own-trade export is available, add `--own-trades own-trades.json`
 before the pipe. Without it, own-trade coverage is unknown. The analyzer still
@@ -133,6 +152,8 @@ prepared, complete ref_flow export via `--own-trades own-trades.json`:
   "isolated_count": 0,
   "covered_from_ms": 1795824000000,
   "covered_until_ms": 1795910400000,
+  "completeness_from_ms": 1795823400000,
+  "receipt_margin_ms": 600000,
   "trades": [
     {"sender": "bot.near", "timestamp_ms": 1795824060000, "pools": [974]}
   ]
@@ -152,7 +173,11 @@ the requested interval and escape the completeness count, causing false absence
 near the start. Export from several minutes before the earliest required lookback
 boundary, and do not analyze windows needing coverage before that boundary.
 This operational margin reduces the risk but cannot bound arbitrary receipt delays;
-the completeness-range extension remains tracked in issue #13.
+the export therefore counts incomplete enrichment from 10 minutes before the
+requested start and writes `completeness_from_ms` and `receipt_margin_ms`. The
+analyzer validates the guard when present and treats an export without it as
+unable to establish absence: listed trades still count as present, every other
+window is unknown. Exports made before the guard existed must be regenerated.
 
 Without this input, own-trade status is unknown, not absent. Reports show both
 all windows and a cohort with no observed pool-974 self-trade in fully covered
@@ -163,19 +188,25 @@ from making the 01:00 near-UTC window appear unexposed. Trades before the lookba
 baseline; this filtering does not construct counterfactual reserves. In particular,
 the bot's 00 UTC executions may contaminate the near-00UTC subset.
 
-**Freeze before outcome inspection:** the following two analysis definitions
-remain open and are tracked in [issue #13](https://github.com/fathens/zaciraci/issues/13):
+**Freeze before outcome inspection:** two analysis definitions were open in
+[issue #13](https://github.com/fathens/zaciraci/issues/13) and are now decided:
 
-1. The difference-cohort comparison and decision/withholding rule for lookback
-   sensitivity, accounting for dependent samples rather than CI overlap alone.
-2. Whether gap eligibility will use scheduled ticks, with an explicit allowed
-   missing-tick count and treatment of legacy logs. Current behavior uses observed
-   time gaps with a 180-second limit.
+1. Lookback sensitivity is compared on a common-coverage population with nested
+   cohorts and jointly resampled contrasts, with explicit withholding rules; CI
+   overlap of separate reports is not used.
+2. Gap eligibility keeps the observed-time rule with a 180-second limit for this
+   collection. It is not an allowed missing-tick count, and no scheduled-tick
+   migration happens during the experiment.
 
-Record decisions, rationale and applicable data before inspecting outcomes.
-Until these are frozen, restrict work to collection and data-quality checks, not
-strategy conclusions. Additional diagnostics and receipt-delay checks in issue
-#13 are separate improvements, not definition changes that require freezing.
+The [analysis definitions](ANALYSIS_PLAN.md) record the decisions, rationale,
+applicable collection bounds and the verification still required per run. They
+are frozen on merge of the pull request that adds them; the commit is recorded in
+issue #13. The standalone report loop below does not implement the required
+common-coverage cohort comparison or joint bootstrap contrasts;
+`compare_lookbacks.py` does, with explicit experiment bounds.
+Until that merge, and afterwards until the per-run verification in the
+definitions is complete, restrict work to collection and data-quality checks, not
+strategy conclusions.
 
 After freezing these definitions and before interpreting results, run the required
 lookback sensitivity analysis:
@@ -186,6 +217,48 @@ for minutes in 120 240 480 1440; do
     --own-trades own-trades.json --own-lookback-minutes "$minutes" > "comparison-$minutes.json"
 done
 ```
+
+For the joint comparison, use `compare_lookbacks.py` instead of comparing the
+independent confidence intervals above. Run only after the definitions are frozen
+and the per-run verification is complete. The two bounds below are
+UTC epoch seconds from the verified operational record, not inferred log extrema:
+
+```sh
+python research/wbtc_shadow/compare_lookbacks.py /durable/path/wbtc-shadow/*.jsonl \
+  --own-trades own-trades.json \
+  --experiment-start "$EXPERIMENT_START_EPOCH" \
+  --experiment-end "$EXPERIMENT_END_EPOCH" > lookback-comparison.json
+```
+
+Inference is withheld by default. Add `--archive-verified` and
+`--own-trades-verified` only after independently checking archive boundaries and
+upstream trade ingestion/enrichment completeness. These flags attest to evidence;
+they do not perform those checks or repair missing data. Unknown archive schemas
+fail closed rather than being silently dropped, as does the same file given
+twice. The flags are recorded in the output as `operator_attested`. Counts and
+point estimates remain exploratory even when a contrast interval can be reported.
+Input files and source files are hashed in the output; record the reviewed commit
+IDs separately.
+
+Before attesting own-trade completeness, reconcile the bot's recorded
+transactions with ref_flow over the same interval (read-only):
+
+```sh
+PGSERVICE=zaciraci_readonly psql -X -qAt -v ON_ERROR_STOP=1 \
+  -v from_ms=1795824000000 -v until_ms=1795910400000 \
+  -f research/wbtc_shadow/reconcile_own_trades.sql > own-trade-reconciliation.json
+```
+
+Require `reconciled: true`. A transaction is unreconciled when its id cannot be
+parsed, ref_flow has no frame for it, the frame is not enriched, no trade row
+exists, no trade row has the input and output tokens the bot recorded, the sender
+differs, or the row count disagrees with the frame's `trade_count`. Only the
+token check can catch a receipt the parser failed to return: ingestion writes
+`trade_count` and the rows together. The interval is in the bot's recording time, not block time, so widen it
+by a few minutes on both sides of the export interval; an inverted interval
+reports `reconciled: false`. The output lists the accounts found in
+`trade_transactions`, which is also how to confirm the `sender` used for the
+export. It cannot detect trades missing from both sources.
 
 Export coverage must include at least the longest lookback before the experiment.
 Compare eligible counts, point estimates and confidence intervals at every setting,
@@ -252,11 +325,13 @@ controlled archive files: a wrapper is format validation, not authentication.
   Its median and bootstrap summary use the same daily-block method as raw improvement.
   This log-based diagnostic is not a causal alpha estimate.
 - Use `--max-gap 180` (the default) to set the maximum observed-time gap between retained samples; scheduled
-  start/end tolerance remains 120 seconds. Freeze this threshold before outcome
-  inspection; relaxing it does not interpolate missing quotes. The pool-age
+  start/end tolerance remains 120 seconds. Relaxing it does not interpolate missing
+  quotes. The pool-age
   threshold is separately configurable via `--max-pool-age`. The 180-second
-  default allows one missed minute plus request latency jitter; it does not
-  guarantee the release time inside an unobserved interval is known.
+  limit is a time gap, not a count of missed ticks: with exact 60-second sampling
+  two consecutive missed ticks still pass and three fail, and jitter shifts that
+  mapping. It does not guarantee the release time inside an unobserved interval
+  is known. The threshold is frozen for this collection in ANALYSIS_PLAN.md.
 - Initial state and flag changes emit `collection_enabled` / `collection_disabled`
   with their observed effective time. Known disabled hours and windows crossing
   disabled intervals are excluded from censor rates and counted separately.

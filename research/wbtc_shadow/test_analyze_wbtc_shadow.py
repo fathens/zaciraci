@@ -6,9 +6,11 @@ import unittest
 from pathlib import Path
 
 from analyze_wbtc_shadow import (
+    RECEIPT_MARGIN_MS,
     WBTC,
     analyze,
     compare,
+    censoring_breakdown,
     collection_timeline,
     decode,
     evidence_time,
@@ -55,7 +57,59 @@ def event(timestamp):
     )
 
 
+def guarded(document):
+    """Add the receipt guard that the export writes, for the document's start."""
+    start = document.get("requested_from_ms", document["covered_from_ms"])
+    return dict(
+        document,
+        completeness_from_ms=start - RECEIPT_MARGIN_MS,
+        receipt_margin_ms=RECEIPT_MARGIN_MS,
+    )
+
+
 class AnalysisTests(unittest.TestCase):
+    def test_censoring_breakdown_preserves_sign_source_and_status(self):
+        rows = [
+            dict(
+                relative_sign=sign,
+                relative_bin="10-30",
+                relative_source=source,
+                status=status,
+            )
+            for sign, source, status in (
+                ("positive", "initial_observation", "complete"),
+                ("positive", "initial_observation", "market_gap"),
+                ("negative", "initial_observation", "incomplete_window"),
+                ("positive", "prior_observation_proxy", "missing_scheduled_start"),
+                ("unknown", "unknown", "baseline_warmup"),
+                ("zero", "initial_observation", "complete"),
+            )
+        ]
+        breakdown = censoring_breakdown(rows)
+        self.assertEqual(sum(item["total"] for item in breakdown), 6)
+        self.assertEqual(sum(item["excluded"] for item in breakdown), 4)
+        selected = next(
+            item for item in breakdown
+            if item["relative_sign"] == "positive"
+            and item["relative_source"] == "initial_observation"
+        )
+        self.assertEqual(selected["rate"], 0.5)
+        self.assertEqual(selected["status_counts"], {"complete": 1, "market_gap": 1})
+        self.assertEqual(censoring_breakdown([]), [])
+
+    def test_open_disabled_interval_is_json_serializable(self):
+        result = analyze([
+            dict(
+                event="collection_disabled",
+                details=dict(session_id="one", effective_at_ms=1000),
+            )
+        ])
+        self.assertEqual(
+            result["disabled_intervals"],
+            [dict(start_epoch_seconds=1, end_epoch_seconds=None, open_ended=True)],
+        )
+        json.dumps(result, allow_nan=False)
+
     def test_decoder_is_defensive(self):
         for value in (
             [],
@@ -160,6 +214,14 @@ class AnalysisTests(unittest.TestCase):
         self.assertTrue(all(row["mean_bps"] == 0 for row in reports))
         self.assertTrue(all(row["block_bootstrap_se_bps"] is None for row in reports))
         self.assertIn("incomplete_window", reports[0]["status_counts"])
+        for report, diagnostic in zip(result["reports"], result["censoring_diagnostics"]):
+            bins = diagnostic["censoring_by_sign_source"]
+            self.assertEqual(sum(item["total"] for item in bins),
+                             sum(report["status_counts"].values()))
+            self.assertEqual(diagnostic["status_counts"], report["status_counts"])
+            self.assertEqual(set(diagnostic), {
+                "size_near", "cap_minutes", "side", "subset", "cohort",
+                "status_counts", "censoring_by_sign_source"})
         filtered = [
             item
             for item in events
@@ -222,6 +284,10 @@ class AnalysisTests(unittest.TestCase):
             "own_trade_coverage",
             "valid_observations",
             "excluded_disabled_windows",
+            "disabled_intervals",
+            "censoring_diagnostics",
+            "input_diagnostics",
+            "enable_alignment",
         )
         projection = "jq '{" + ", ".join(keys) + "}'"
         self.assertIn(projection, Path(__file__).with_name("README.md").read_text())
@@ -290,7 +356,7 @@ class AnalysisTests(unittest.TestCase):
             covered_until_ms=1800 * 60000,
             trades=[dict(sender="bot.near", timestamp_ms=25 * 3600000, pools=[974])],
         )
-        result = analyze(events, sizes=(Decimal(1),), own_trades=document)
+        result = analyze(events, sizes=(Decimal(1),), own_trades=guarded(document))
         self.assertTrue(
             any(row["own_trade_status"] == "present" for row in result["orders"])
         )
@@ -315,6 +381,70 @@ class AnalysisTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             analyze([], max_gap=0)
+
+    def test_gap_boundary_is_observed_time_not_missing_tick_count(self):
+        for omitted, expected in (
+            ({1501, 1502}, "complete"),
+            ({1501, 1502, 1503}, "market_gap"),
+        ):
+            events = [
+                event(minute * 60)
+                for minute in range(1801)
+                if minute not in omitted
+            ]
+            legacy = analyze(events, sizes=(Decimal(1),))
+            for item in events:
+                item["details"]["scheduled_at_ms"] = item["details"]["observation"][
+                    "observed_at_ms"
+                ]
+            scheduled = analyze(events, sizes=(Decimal(1),))
+            self.assertEqual(legacy["orders"], scheduled["orders"])
+            selected = [row for row in legacy["orders"] if row["time"] == 25 * 3600]
+            self.assertEqual(len(selected), 8)
+            self.assertEqual({row["status"] for row in selected}, {expected})
+        events = [
+            event(minute * 60 + (0.001 if minute == 1503 else 0))
+            for minute in range(1801)
+            if minute not in (1501, 1502)
+        ]
+        selected = [
+            row for row in analyze(events, sizes=(Decimal(1),))["orders"]
+            if row["time"] == 25 * 3600
+        ]
+        self.assertEqual({row["status"] for row in selected}, {"market_gap"})
+
+    def test_lookback_changes_membership_not_order_outcomes(self):
+        events = [event(minute * 60) for minute in range(1801)]
+        document = dict(
+            sender="bot.near",
+            pending_enrichment_count=0,
+            uncertain_enrichment_count=0,
+            isolated_count=0,
+            covered_from_ms=-1440 * 60000,
+            covered_until_ms=2000 * 60000,
+            trades=[dict(sender="bot.near", timestamp_ms=21 * 3600000, pools=[974])],
+        )
+        previous_cohort = None
+        previous_outcomes = None
+        for lookback in (120, 240, 480, 1440):
+            result = analyze(
+                events, sizes=(Decimal(1),), own_trades=guarded(document),
+                own_lookback_minutes=lookback,
+            )
+            cohort = {
+                (row["time"], row["side"], row["cap_minutes"])
+                for row in result["orders"]
+                if row["own_trade_status"] == "absent_in_covered_window"
+                and row["status"] == "complete"
+            }
+            outcomes = [
+                {key: value for key, value in row.items() if key != "own_trade_status"}
+                for row in result["orders"]
+            ]
+            if previous_cohort is not None:
+                self.assertTrue(cohort.issubset(previous_cohort))
+                self.assertEqual(outcomes, previous_outcomes)
+            previous_cohort, previous_outcomes = cohort, outcomes
 
     def test_capture_requires_wrapper_and_counts_oversized_events(self):
         raw = event(0)
@@ -348,12 +478,12 @@ class AnalysisTests(unittest.TestCase):
                 dict(sender="bot.near", timestamp_ms=24 * 3600000 + 300000, pools=[974])
             ],
         )
-        result = analyze(events, sizes=(Decimal(1),), own_trades=document)
+        result = analyze(events, sizes=(Decimal(1),), own_trades=guarded(document))
         rows = [row for row in result["orders"] if row["time"] == 25 * 3600]
         self.assertTrue(all(row["own_trade_status"] == "present" for row in rows))
         document["trades"] = []
         document["covered_from_ms"] = 24 * 3600000
-        rows = analyze(events, sizes=(Decimal(1),), own_trades=document)["orders"]
+        rows = analyze(events, sizes=(Decimal(1),), own_trades=guarded(document))["orders"]
         self.assertTrue(
             all(
                 row["own_trade_status"] == "unknown"
@@ -363,7 +493,46 @@ class AnalysisTests(unittest.TestCase):
         )
         document["trades"] = [dict(sender="bot.near", timestamp_ms=0, pools=[974])]
         with self.assertRaises(ValueError):
-            analyze(events, own_trades=document)
+            analyze(events, own_trades=guarded(document))
+
+    def test_export_without_receipt_guard_cannot_declare_absence(self):
+        events = [event(minute * 60) for minute in range(1801)]
+        document = dict(
+            sender="bot.near",
+            pending_enrichment_count=0,
+            uncertain_enrichment_count=0,
+            isolated_count=0,
+            covered_from_ms=-1440 * 60000,
+            covered_until_ms=2000 * 60000,
+            trades=[dict(sender="bot.near", timestamp_ms=21 * 3600000, pools=[974])],
+        )
+        legacy = analyze(events, sizes=(Decimal(1),), own_trades=document)
+        self.assertFalse(legacy["own_trade_coverage"]["absence_eligible"])
+        self.assertFalse(legacy["own_trade_coverage"]["receipt_guard_present"])
+        statuses = {row["own_trade_status"] for row in legacy["orders"]}
+        self.assertEqual(statuses, {"present", "unknown"})
+        current = analyze(events, sizes=(Decimal(1),), own_trades=guarded(document))
+        self.assertTrue(current["own_trade_coverage"]["absence_eligible"])
+        self.assertIn(
+            "absent_in_covered_window",
+            {row["own_trade_status"] for row in current["orders"]},
+        )
+
+    def test_boundary_population_does_not_depend_on_first_sample_time(self):
+        end = 28 * 3600
+        late = [event(minute * 60) for minute in range(1801) if minute != 25 * 60]
+        for events in ([event(minute * 60) for minute in range(1801)], late):
+            result = analyze(events, sizes=(Decimal(1),), experiment_start=25 * 3600,
+                             experiment_end=end)
+            self.assertEqual({row["time"] for row in result["orders"]}, {25 * 3600})
+            self.assertEqual(result["excluded_boundary_windows"], 3)
+        tight = analyze(late, sizes=(Decimal(1),), experiment_start=25 * 3600,
+                        experiment_end=25 * 3600 + 9239)
+        self.assertEqual(tight["orders"], [])
+        self.assertEqual(tight["excluded_boundary_windows"], 3)
+        exact = analyze(late, sizes=(Decimal(1),), experiment_start=25 * 3600,
+                        experiment_end=25 * 3600 + 9240)
+        self.assertEqual({row["time"] for row in exact["orders"]}, {25 * 3600})
 
     def test_missing_start_uses_only_recent_prior_relative(self):
         events = [
@@ -410,6 +579,9 @@ class AnalysisTests(unittest.TestCase):
             )
         result = analyze(events, sizes=(Decimal(1),))
         self.assertGreater(result["excluded_disabled_windows"], 0)
+        self.assertEqual(result["disabled_intervals"], [dict(
+            start_epoch_seconds=1500 * 60, end_epoch_seconds=1680 * 60,
+            open_ended=False)])
         self.assertFalse(
             any(23 * 3600 <= row["time"] < 28 * 3600 for row in result["orders"])
         )
@@ -430,7 +602,8 @@ class AnalysisTests(unittest.TestCase):
         document["pending_enrichment_count"] = 0
         self.assertEqual(own_trade_index(document), ([1], None, None))
         document.update(uncertain_enrichment_count=0, isolated_count=0)
-        self.assertEqual(own_trade_index(document), ([1], 0, 100))
+        self.assertEqual(own_trade_index(document), ([1], None, None))
+        self.assertEqual(own_trade_index(guarded(document)), ([1], 0, 100))
         for field in ("uncertain_enrichment_count", "isolated_count"):
             for count in (None, 1):
                 document[field] = count
