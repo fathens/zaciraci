@@ -14,6 +14,13 @@ primary_region = "nrt"
   RUST_LOG = "info"
   RUST_BACKTRACE = "1"
   PG_POOL_SIZE = "10"
+  # Cap glibc malloc arenas. Each prediction chunk loads ~130 MiB of price
+  # history on whichever blocking thread runs the query; with the default
+  # (8 arenas per core) that freed memory stays in 4-5 separate arenas and the
+  # daily prediction cycle reached the 964 MiB limit (OOM-killed 5 times in 12
+  # days). Measured peak for one cycle: 658 MiB unset, 347 MiB with 2, with a
+  # few seconds of extra run time.
+  MALLOC_ARENA_MAX = "2"
 
 # CRITICAL: keep this service single-instance. `ensure_ref_storage_setup`
 # relies on a process-local lock (REF_STORAGE_LOCKS); running multiple
